@@ -1,8 +1,23 @@
--- 工作区动作：切根目录、新建/关闭/切换工作区、保存会话。
+-- 工作区动作：切根目录、新建/打开/关闭工作空间与项目、保存快照。
+--
+-- 术语（与 registry.lua 一致）：
+--   工作空间（workspace）= 一组项目，磁盘上只有定义（名字 + 目录列表）
+--   项目（project）      = 一个 tab + 一个主根目录
+--   快照（snapshot）     = 项目的布局/buffer，自动保存，不需要手动「保存会话」
 local lifecycle = require("tab_workspace.lifecycle")
 local state = require("tab_workspace.state")
 
 local M = {}
+
+---@return table
+local function registry()
+	return require("tab_workspace.registry")
+end
+
+---@return table
+local function store()
+	return require("tab_workspace.store")
+end
 
 --- 设置当前 tab 的工作区根目录（按 tab 用 :tcd，neo-tree 会经 DirChanged 自动跟随）
 ---@param dir? string
@@ -19,11 +34,11 @@ function M.set_root(dir)
 	end
 	-- 用表形式传参：目录里带空格/特殊字符也不需要手动 fnameescape
 	local ok, err = pcall(vim.cmd.tcd, { args = { dir } })
-	if not ok then
-		vim.notify(string.format("failed to switch workspace root: %s", tostring(err)), vim.log.levels.ERROR)
-	else
+	if ok then
 		-- 显式设根 = 锁定：自动跟随不再覆盖它（<leader>lwR 解除）
 		require("tab_workspace.root").set_pin(vim.api.nvim_get_current_tabpage(), dir)
+	else
+		vim.notify(string.format("failed to switch workspace root: %s", tostring(err)), vim.log.levels.ERROR)
 	end
 	return ok
 end
@@ -42,11 +57,18 @@ function M.prompt_root(on_done)
 	end)
 end
 
---- 重命名当前工作区（按根目录存别名；传空串 = 恢复默认 basename）
+-- ================= 名字 =================
+
+--- 重命名当前工作空间（同时更新定义层名字与 tab 显示别名；空串 = 恢复默认）
 ---@param name string
 ---@return boolean
 function M.set_workspace_name(name)
 	local root = require("tab_workspace.root")
+	local tab = vim.api.nvim_get_current_tabpage()
+	local ws_id = registry().binding(tab)
+	if ws_id and (name or "") ~= "" then
+		registry().rename(ws_id, name)
+	end
 	root.set_alias(root.cwd(), name)
 	local label = root.name()
 	if (name or "") == "" then
@@ -57,11 +79,13 @@ function M.set_workspace_name(name)
 	return true
 end
 
---- 交互式重命名当前工作区：留空回车 = 恢复默认名
+--- 交互式重命名当前工作空间：留空回车 = 恢复默认名
 function M.rename_workspace()
 	local root = require("tab_workspace.root")
 	local dir = root.cwd()
-	local current = root.alias(dir) or root.name()
+	local ws_id = registry().binding(vim.api.nvim_get_current_tabpage())
+	local ws = ws_id and registry().get_by_id(ws_id)
+	local current = (ws and ws.name) or root.alias(dir) or root.name()
 	vim.ui.input({ prompt = string.format("Workspace name (%s): ", dir), default = current }, function(input)
 		if input == nil then
 			return -- 取消
@@ -70,28 +94,19 @@ function M.rename_workspace()
 	end)
 end
 
---- 保存当前会话（若有）
---- 覆盖前先确认当前工作区确实属于该会话：resession 的 current_session 只记住
---- 「上次 load 的名字」，载入 A 后在 B 里干活会把 B 写进 A.json（存 A 打开成 B）。
-function M.save_session()
-	local store = require("tab_workspace.store")
-	local current = store.current()
-	if current then
-		local ok_guard, guard = pcall(require, "tab_workspace.session_guard")
-		if ok_guard and not guard.fits(current) then
-			vim.notify(
-				string.format(
-					"session %s belongs to another project; current workspace not saved (kept intact)",
-					current
-				),
-				vim.log.levels.WARN
-			)
-			return
-		end
+-- ================= 保存 =================
+
+--- 立即把所有 tab 的快照写盘（autosave 之外的手动入口，<leader>lst / <leader>lss）
+---@param opts? { notify?: boolean }
+function M.save_session(opts)
+	opts = opts or {}
+	store().save_all({ quiet = true })
+	if opts.notify then
+		vim.notify("tab_workspace: snapshots saved", vim.log.levels.INFO)
 	end
-	-- save_all 会带上 session_configs 里记录的 dir（自定义会话目录也不会写错地方）
-	store.save_all({ notify = false })
 end
+
+-- ================= 列表 / 切换 =================
 
 --- 工作区（tab）列表：列表切换的唯一数据源，也开放给用户自建 UI。
 ---
@@ -104,6 +119,8 @@ end
 ---@field dir string 根目录（家目录写成 ~）
 ---@field buffers integer 该 tab 的 buffer 数
 ---@field current boolean 是否是当前 tab
+---@field workspace? string 所属工作空间名
+---@field project? string 所属项目名
 
 ---@param opts? { order?: "recent"|"number" }
 ---@return TabWorkspaceItem[]
@@ -135,6 +152,18 @@ function M.tab_items(opts)
 
 	local items = {}
 	for _, tab in ipairs(tabs) do
+		local ws_name, project_name
+		local ws_id, project_id = registry().binding(tab)
+		if ws_id then
+			local ws = registry().get_by_id(ws_id)
+			ws_name = ws and ws.name or nil
+			for _, project in ipairs((ws and ws.projects) or {}) do
+				if project.id == project_id then
+					project_name = project.name
+					break
+				end
+			end
+		end
 		items[#items + 1] = {
 			tab = tab,
 			number = vim.api.nvim_tabpage_get_number(tab),
@@ -142,6 +171,8 @@ function M.tab_items(opts)
 			dir = vim.fn.fnamemodify(root.cwd(tab), ":~"),
 			buffers = #state.tab_buffers(tab),
 			current = tab == current,
+			workspace = ws_name,
+			project = project_name,
 		}
 	end
 	return items
@@ -165,170 +196,136 @@ function M.goto_tab(target)
 	return true
 end
 
---- 工作区 / 会话统一选择器
----
---- 列表 = 已打开的 tab（工作区，最近使用的在前） + 已保存但未打开的会话 + 「打开新目录」。
---- 选择已打开的 tab → 切过去；选择会话 → 新开 tab 里载入（不顶掉当前工作区）；
---- 选择「打开新目录」→ 走 new_workspace（会先保存当前会话）。
----@param opts? table 除 store 的选项（如 dir）外：`select` 可换成自己的选择器，
---- 签名与 vim.ui.select 相同（默认就是它）
-function M.picker(opts)
+--- 在当前 tab 与上一个 tab 之间切换（多步切换用 picker / tab_items）
+function M.alternate()
+	local current = vim.api.nvim_get_current_tabpage()
+	for _, tab in ipairs(state.recent_tabs()) do
+		if tab ~= current then
+			vim.api.nvim_set_current_tabpage(tab)
+			return
+		end
+	end
+end
+
+-- ================= 打开 =================
+
+--- 在「当前 tab（若干净）或新 tab」里恢复一个项目
+---@param project table
+---@param ws table
+---@param opts? { reuse?: boolean }
+---@return integer tab
+function M.open_project(project, ws, opts)
 	opts = opts or {}
-	local select = opts.select or vim.ui.select
-	local root = require("tab_workspace.root")
-	local ok_guard, guard = pcall(require, "tab_workspace.session_guard")
-
-	local items = {}
-	local open_roots = {}
-
-	-- 1. 已打开的工作区（最近使用的在前）
-	for _, item in ipairs(M.tab_items()) do
-		open_roots[(root.cwd(item.tab):gsub("/+$", ""))] = true
-		item.kind = "tab"
-		items[#items + 1] = item
+	local snapshot = require("tab_workspace.snapshot")
+	local current = vim.api.nvim_get_current_tabpage()
+	-- 只有「干净空 tab」才复用：这正是「打开工作区多出一个空 tab」的修复点
+	if not (opts.reuse and snapshot.is_clean(current)) then
+		vim.cmd("tabnew")
 	end
+	local tab = vim.api.nvim_get_current_tabpage()
+	registry().bind(tab, ws.id, project.id)
 
-	-- 2. 已保存、但根目录还没被任何 tab 打开的会话（最近的在前）
-	local store = require("tab_workspace.store")
-	local saved = {}
-	for _, name in ipairs(store.list({ dir = opts.dir })) do
-		local data = ok_guard and guard.read(name, opts) or nil
-		local opened = false
-		if ok_guard and type(data) == "table" then
-			for path in pairs(guard.roots_of_data(data)) do
-				if open_roots[path] then
-					opened = true
-					break
-				end
-			end
-		end
-		if not opened then
-			local dir
-			if type(data) == "table" then
-				local first_tab = data.tabs and data.tabs[1]
-				dir = type(first_tab) == "table" and first_tab.cwd or data.global and data.global.cwd
-			end
-			-- 与 load_order = "modification_time" 一致：最近的在前
-			local path = store.session_file(name, opts.dir)
-			saved[#saved + 1] = {
-				kind = "session",
-				name = name,
-				dir = type(dir) == "string" and dir ~= "" and vim.fn.fnamemodify(dir, ":~") or "",
-				mtime = path and vim.fn.getftime(path) or 0,
-			}
-		end
-	end
-	table.sort(saved, function(a, b)
-		return a.mtime > b.mtime
-	end)
-	vim.list_extend(items, saved)
-
-	items[#items + 1] = { kind = "new" }
-
-	---@param item table
-	---@return string
-	local function format_item(item)
-		if item.kind == "new" then
-			return "+ Open directory…"
-		end
-		if item.kind == "tab" then
-			return string.format(
-				"%s %d  %s  %s  %d buf",
-				item.current and "●" or "○",
-				item.number,
-				item.name,
-				item.dir,
-				item.buffers
-			)
-		end
-		return string.format("·    %s  %s", item.name, item.dir)
-	end
-
-	select(items, {
-		prompt = "Workspace",
-		format_item = format_item,
-	}, function(item)
-		if not item then
-			return
-		end
-		if item.kind == "tab" then
-			M.goto_tab(item)
-		elseif item.kind == "session" then
-			-- 新开一个 tab 再载入：tab 作用域会话会复用「干净的当前 tab」，
-			-- 直接载入会把当前工作区顶掉。
-			M.save_session()
-			vim.cmd("tabnew")
-			M.load_session(item.name, opts)
+	local data = store().read_snapshot(project.id)
+	if data then
+		snapshot.restore(data)
+	else
+		-- 第一次打开：没有快照，只把根设好
+		if vim.fn.isdirectory(project.root) == 0 then
+			vim.notify(string.format("project root does not exist: %s", project.root), vim.log.levels.WARN)
 		else
-			M.new_workspace()
+			M.set_root(project.root)
 		end
-	end)
+	end
+	return tab
 end
 
---- 删除已保存的会话（只列磁盘上的会话文件，已打开的 tab 不在其中）。
---- 当前会话不列出：删掉后 autosave / VimLeavePre 会把它重新写回，看起来像没删掉。
-function M.delete_session()
-	local store = require("tab_workspace.store")
-
-	local current = store.current()
-	local sessions = store.list()
-	local ok_guard, guard = pcall(require, "tab_workspace.session_guard")
-
-	local items = {}
-	for _, name in ipairs(sessions) do
-		if name ~= current then
-			local dir
-			local data = ok_guard and guard.read(name) or nil
-			if type(data) == "table" then
-				for root in pairs(guard.roots_of_data(data)) do
-					dir = vim.fn.fnamemodify(root, ":~")
-					break
-				end
-			end
-			items[#items + 1] = { name = name, dir = dir }
-		end
-	end
-
-	if #items == 0 then
-		vim.notify("没有可删除的已保存会话", vim.log.levels.INFO)
-		return
-	end
-
-	vim.ui.select(items, {
-		prompt = "Delete session",
-		format_item = function(item)
-			return item.dir and string.format("%s  %s", item.name, item.dir) or item.name
-		end,
-	}, function(item)
-		if not item then
-			return
-		end
-		local choice = vim.fn.confirm(string.format('删除会话 "%s"？', item.name), "&Yes\n&No", 2)
-		if choice ~= 1 then
-			return
-		end
-		local ok_del, err = store.delete(item.name)
-		if ok_del then
-			vim.notify(string.format('已删除会话 "%s"', item.name))
-		else
-			vim.notify(string.format("删除会话失败: %s", tostring(err)), vim.log.levels.ERROR)
-		end
-	end)
-end
-
---- 载入会话（tab 作用域会话会复用当前 tab，而不是每载一次多一个 tab）
----@param name? string
+--- 打开工作空间：已打开的项目直接切过去，没打开的项目按定义顺序依次恢复。
+---@param key string? 工作空间 id 或名字；省略 = 交互选择
 ---@param opts? table
-function M.load_session(name, opts)
-	if not name then
-		-- 无参 = 交互选择：统一到 picker（同一个入口管「打开中的 / 已保存的 / 新目录」）
+---@return boolean ok
+function M.open_workspace(key, opts)
+	if not key then
 		return M.picker(opts)
 	end
-	require("tab_workspace.store").load(name, opts)
+	local ws = registry().get(key)
+	if not ws then
+		vim.notify(string.format("workspace not found: %s", tostring(key)), vim.log.levels.WARN)
+		return false
+	end
+	if #(ws.projects or {}) == 0 then
+		vim.notify(string.format("workspace has no projects: %s", ws.name), vim.log.levels.WARN)
+		return false
+	end
+
+	local ok, err = pcall(function()
+		store().set_loading(true)
+		local first = true
+		local focused
+		for _, project in ipairs(ws.projects) do
+			local tab = registry().tab_of_project(project.id)
+			if not tab then
+				tab = M.open_project(project, ws, { reuse = first })
+			end
+			first = false
+			if project.id == ws.active then
+				focused = tab
+			end
+		end
+		focused = focused or registry().tab_of_project(ws.projects[1].id)
+		if focused and vim.api.nvim_tabpage_is_valid(focused) then
+			vim.api.nvim_set_current_tabpage(focused)
+		end
+		registry().touch(ws.id)
+	end)
+	store().set_loading(false)
+
+	if not ok then
+		vim.notify(string.format("failed to open workspace %s: %s", ws.name, tostring(err)), vim.log.levels.ERROR)
+		return false
+	end
+
+	require("tab_workspace.listed").relist()
+	store().emit_post_load()
+	return true
 end
 
---- 新建工作区：保存当前会话 + 开新 tab + 设置根目录。
---- 没给目录时先问目录：取消就什么都不做，不要留下一个没有根目录的空 tab。
+--- 把一个目录作为项目加进已存在的工作空间，并打开它的 tab。
+---@param ws table 工作空间
+---@param abs string 归一化后的绝对路径
+---@return boolean
+local function add_to_workspace(ws, abs)
+	local project = registry().add_project(ws.id, abs)
+	if not project then
+		vim.notify("failed to add project: " .. abs, vim.log.levels.ERROR)
+		return false
+	end
+
+	-- 已经打开过（比如刚才在别的 tab 里打开）：切过去，不重复开 tab
+	local existing = registry().tab_of_project(project.id)
+	if existing then
+		registry().set_active(ws.id, project.id)
+		vim.api.nvim_set_current_tabpage(existing)
+		return true
+	end
+
+	M.save_session()
+	M.open_project(project, ws, { reuse = false })
+	registry().set_active(ws.id, project.id)
+	return true
+end
+
+---@param dir string
+---@return string?
+local function resolve_dir(dir)
+	local abs = store().norm(dir)
+	if not abs or vim.fn.isdirectory(abs) == 0 then
+		vim.notify(string.format("workspace root does not exist: %s", tostring(dir)), vim.log.levels.WARN)
+		return nil
+	end
+	return abs
+end
+
+--- 新建工作空间（目录已属于某个工作空间时，直接打开它）。
 ---@param dir? string
 ---@return boolean|nil
 function M.new_workspace(dir)
@@ -341,42 +338,272 @@ function M.new_workspace(dir)
 		end)
 		return
 	end
-	-- 先校验再建 tab：目录不对时不要留下一个没有根目录的空 tab
-	local root = vim.fn.fnamemodify(vim.fn.expand(dir), ":p")
-	if vim.fn.isdirectory(root) == 0 then
-		vim.notify(string.format("workspace root does not exist: %s", root), vim.log.levels.WARN)
+	local abs = resolve_dir(dir)
+	if not abs then
 		return false
 	end
-	M.save_session()
-	vim.cmd("tabnew")
-	return M.set_root(root)
-end
 
---- 关闭工作区：关 tab → 清理归属与孤儿 buffer → 保存会话。
---- 顺序很重要：先保存会把「刚关掉的 tab」继续留在会话文件里，下次 load 又复活。
-function M.close_workspace()
-	if #vim.api.nvim_list_tabpages() > 1 then
-		vim.cmd("tabclose")
+	local existing_ws, existing_project = registry().find_by_root(abs)
+	if existing_ws then
+		if registry().tab_of_project(existing_project.id) then
+			registry().set_active(existing_ws.id, existing_project.id)
+			return M.open_workspace(existing_ws.id)
+		end
+		return add_to_workspace(existing_ws, abs)
 	end
-	lifecycle.prune()
-	M.save_session()
+
+	local ws = registry().create(vim.fn.fnamemodify(abs, ":t"))
+	return add_to_workspace(ws, abs)
 end
 
---- 在当前 tab 与上一个 tab 之间切换（多步切换用 picker / tab_items）
-function M.alternate()
-	local current = vim.api.nvim_get_current_tabpage()
-	for _, tab in ipairs(state.recent_tabs()) do
-		if tab ~= current then
-			vim.api.nvim_set_current_tabpage(tab)
-			return
+--- 把目录作为新项目加进「当前 tab 所属的工作空间」（当前 tab 未绑定则先按它的根懒绑定）
+---@param dir? string
+---@return boolean|nil
+function M.add_project(dir)
+	if not dir or dir == "" then
+		vim.ui.input({ prompt = "Add project root: ", default = vim.fn.getcwd(), completion = "dir" }, function(input)
+			if input and input ~= "" then
+				M.add_project(input)
+			end
+		end)
+		return
+	end
+	local abs = resolve_dir(dir)
+	if not abs then
+		return false
+	end
+
+	local ws = registry().ensure_tab(vim.api.nvim_get_current_tabpage())
+	if not ws then
+		return false
+	end
+	return add_to_workspace(ws, abs)
+end
+
+--- 载入工作空间（兼容旧 API 名）
+---@param name? string
+---@param opts? table
+function M.load_session(name, opts)
+	if not name then
+		return M.picker(opts)
+	end
+	return M.open_workspace(name, opts)
+end
+
+-- ================= 关闭 / 删除 =================
+
+--- 关闭当前项目（tab）：先存快照，再关 tab，最后清理孤儿 buffer。
+---@return boolean
+function M.close_project()
+	if #vim.api.nvim_list_tabpages() <= 1 then
+		vim.notify("last workspace: use :q to quit Neovim", vim.log.levels.INFO)
+		return false
+	end
+	local tab = vim.api.nvim_get_current_tabpage()
+	store().save_tab(tab, { quiet = true })
+	vim.cmd("tabclose")
+	lifecycle.prune()
+	-- 把工作空间的 focus 交给同组剩下的 tab
+	local ws_id = registry().binding(vim.api.nvim_get_current_tabpage())
+	if ws_id then
+		local tabs = registry().tabs_of_ws(ws_id)
+		if tabs[1] then
+			local _, project_id = registry().binding(tabs[1])
+			registry().set_active(ws_id, project_id)
 		end
 	end
+	return true
+end
+
+--- 关闭当前工作空间（它的所有 tab）；单 tab 时等价于 close_project。
+--- 只关 tab，不删定义（下次还能从 picker 打开）；删除定义用 delete_workspace。
+---@return boolean
+function M.close_workspace()
+	local ws_id = registry().binding(vim.api.nvim_get_current_tabpage())
+	if not ws_id then
+		return M.close_project()
+	end
+	local ws = registry().get_by_id(ws_id)
+	local tabs = registry().tabs_of_ws(ws_id)
+	if #tabs <= 1 then
+		return M.close_project()
+	end
+
+	local choice = vim.fn.confirm(
+		string.format("Close workspace %s (%d tabs)?", ws and ws.name or ws_id, #tabs),
+		"&Yes\n&No",
+		2
+	)
+	if choice ~= 1 then
+		return false
+	end
+
+	-- 先存：tabclose 之后就抓不到这些 tab 的布局了
+	store().save_all({ quiet = true })
+	for i = #tabs, 1, -1 do
+		local tab = tabs[i]
+		if vim.api.nvim_tabpage_is_valid(tab) and #vim.api.nvim_list_tabpages() > 1 then
+			vim.api.nvim_set_current_tabpage(tab)
+			pcall(vim.cmd.tabclose)
+		end
+	end
+	lifecycle.prune()
+	return true
+end
+
+--- 删除工作空间定义（连带它的项目快照）。打开中的 tab 会解绑，不会被关掉。
+---@param name? string 省略 = 交互选择
+---@return boolean
+function M.delete_workspace(name)
+	local all = registry().list()
+	local function do_delete(ws)
+		if not ws then
+			return false
+		end
+		local choice = vim.fn.confirm(
+			string.format('Delete workspace "%s" (%d projects)?', ws.name, #(ws.projects or {})),
+			"&Yes\n&No",
+			2
+		)
+		if choice ~= 1 then
+			return false
+		end
+		for _, tab in ipairs(registry().tabs_of_ws(ws.id)) do
+			registry().unbind(tab)
+		end
+		registry().delete(ws.id)
+		vim.notify(string.format('deleted workspace "%s"', ws.name))
+		return true
+	end
+
+	if name then
+		return do_delete(registry().get(name))
+	end
+	if #all == 0 then
+		vim.notify("没有可删除的工作空间", vim.log.levels.INFO)
+		return false
+	end
+	vim.ui.select(all, {
+		prompt = "Delete workspace",
+		format_item = function(ws)
+			local roots = {}
+			for _, project in ipairs(ws.projects or {}) do
+				roots[#roots + 1] = vim.fn.fnamemodify(project.root, ":~")
+			end
+			return string.format("%s  %s", ws.name, table.concat(roots, ", "))
+		end,
+	}, function(wa)
+		do_delete(wa)
+	end)
+	return true
+end
+
+--- 兼容旧 API 名
+function M.delete_session()
+	return M.delete_workspace()
+end
+
+-- ================= 选择器 =================
+
+--- 工作空间选择器
+---
+--- 列表 = 已打开的 tab（最近使用的在前） + 已保存的工作空间 + 「打开新目录」。
+--- 选择已打开的 tab → 切过去；选择工作空间 → 打开它缺失的项目并聚焦到 active 项目；
+--- 选择「打开新目录」→ 在当前工作空间里加项目（当前 tab 没绑定时新建工作空间）。
+---
+--- 注意：这里**不再**预先 `tabnew`。复不复用当前 tab 由 snapshot.is_clean 决定，
+--- 否则就会重现「从干净 tab 打开工作区，结果多一个空 tab」。
+---@param opts? table `select` 可换成自己的选择器（签名同 vim.ui.select），
+--- `dir` 可覆盖存储目录
+function M.picker(opts)
+	opts = opts or {}
+	local select = opts.select or vim.ui.select
+	local root = require("tab_workspace.root")
+
+	local items = {}
+	for _, item in ipairs(M.tab_items()) do
+		item.kind = "tab"
+		items[#items + 1] = item
+	end
+
+	-- 已保存的工作空间（mru 降序）；标出「已打开几个项目」
+	local workspaces = registry().list()
+	local open_counts = {}
+	for _, ws in ipairs(workspaces) do
+		local count = 0
+		for _, project in ipairs(ws.projects or {}) do
+			if registry().tab_of_project(project.id) then
+				count = count + 1
+			end
+		end
+		open_counts[ws.id] = count
+		items[#items + 1] = {
+			kind = "workspace",
+			ws = ws,
+			name = ws.name,
+			projects = #(ws.projects or {}),
+			open = count,
+			dirs = (function()
+				local dirs = {}
+				for _, project in ipairs(ws.projects or {}) do
+					dirs[#dirs + 1] = vim.fn.fnamemodify(project.root, ":~")
+				end
+				return table.concat(dirs, ", ")
+			end)(),
+		}
+	end
+
+	if registry().binding(vim.api.nvim_get_current_tabpage()) then
+		items[#items + 1] = { kind = "add" }
+	end
+	items[#items + 1] = { kind = "new" }
+
+	---@param item table
+	---@return string
+	local function format_item(item)
+		if item.kind == "new" then
+			return "+ Open new workspace…"
+		end
+		if item.kind == "add" then
+			return "+ Add project to this workspace…"
+		end
+		if item.kind == "tab" then
+			return string.format(
+				"%s %d  %s  %s  %d buf",
+				item.current and "●" or "○",
+				item.number,
+				item.name,
+				item.dir,
+				item.buffers
+			)
+		end
+		local status = item.open > 0 and string.format("  [open %d/%d]", item.open, item.projects) or ""
+		return string.format("▸ %s  (%d)  %s%s", item.name, item.projects, item.dirs, status)
+	end
+
+	select(items, {
+		prompt = "Workspace",
+		format_item = format_item,
+	}, function(item)
+		if not item then
+			return
+		end
+		if item.kind == "tab" then
+			M.goto_tab(item)
+		elseif item.kind == "workspace" then
+			M.open_workspace(item.ws.id, opts)
+		elseif item.kind == "add" then
+			M.new_workspace()
+		else
+			M.new_workspace()
+		end
+	end)
 end
 
 -- ================= 辅助根（主根 + N 辅助根）=================
 
 --- 给当前工作区附加一个辅助根（<leader>lw+）
---- cwd 永远是主根；辅助根只影响多根消费者（<leader>ew 的 workspace 树、会话）。
+--- cwd 永远是主根；辅助根只影响多根消费者（<leader>ew 的 workspace 树、快照）。
 ---@param dir? string 省略则交互输入
 function M.attach_root(dir)
 	local roots = require("tab_workspace.roots")
@@ -431,6 +658,18 @@ end
 --- 打开多根树（neo-tree 的 workspace 源）
 function M.tree()
 	vim.cmd("Neotree workspace toggle")
+end
+
+--- 当前 tab 所属工作空间（定义层对象）
+---@return table? ws, table? project
+function M.current_workspace()
+	return registry().ensure_tab(vim.api.nvim_get_current_tabpage())
+end
+
+--- 所有已保存的工作空间
+---@return table[]
+function M.workspaces()
+	return registry().list()
 end
 
 return M

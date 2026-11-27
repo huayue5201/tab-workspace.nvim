@@ -42,7 +42,7 @@ can do anything, not just the API listed here.
 | `DirChanged` | `:tcd` / `:cd` changed the root → same as above |
 | `User TabWorkspaceRoot` | `<leader>lws` / `lwr` / `lwR` changed the root → same as above |
 | `User TabWorkspaceName` | `<leader>lwN` renamed the workspace → only refreshes the statusline name, no root rescan |
-| Session restore `post_load` | sync once after every tab's root has been restored |
+| Snapshot restore (`store.emit_post_load`) | sync once after every tab's root has been restored |
 | `BufReadPost` / `FileType` | a newly opened file under the root automatically gets `w.opt` and `w.map` applied |
 
 Scope is decided by **whether the file path is under the root**, not by "the

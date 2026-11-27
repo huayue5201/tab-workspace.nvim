@@ -115,11 +115,14 @@ local entry = data.list[1]
 check(entry.root ~= nil, "会话条目带 root")
 check(type(entry.aux) == "table" and entry.aux[1] == root_b, "会话条目带辅助根")
 
--- 恢复：先把当前 tab 的辅助根清空，再从会话装回去
+-- 恢复：快照往返（新内核里真正落盘/读回的是 snapshot，不是 resession）
+local snapshot = require("tab_workspace.snapshot")
+local snap = snapshot.capture(tab)
+check(type(snap.aux) == "table" and snap.aux[1] == root_b, "快照条目带辅助根")
 roots.clear(tab)
 check(#roots.aux(tab) == 0, "清空后没有辅助根")
-session.restore(data)
-check(#roots.aux(tab) == 1 and roots.aux(tab)[1] == root_b, "会话恢复后辅助根回来了")
+snapshot.restore(snap)
+check(#roots.aux(tab) == 1 and roots.aux(tab)[1] == root_b, "快照恢复后辅助根回来了")
 
 -- 没有辅助根时不写 aux（会话文件保持干净）
 vim.cmd("tabnew")

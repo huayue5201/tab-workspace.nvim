@@ -1,345 +1,321 @@
--- 会话存储适配层：**唯一** require("resession") 的地方。
+-- 会话内核的存储层：路径、JSON 原子写、项目快照的读写。
 --
--- 为什么要有这一层：tab_workspace 需要 resession 没提供的几个能力
--- （load 侧 buffer 过滤、失效 cwd 兜底、干净 tab 复用、按归属校验的 autosave），
--- 这些能力以前以猴补的形式散在 plugins/tools/resession.lua 和 session_guard.lua 里。
--- 收口到这里之后：
---   * 上层只认 store 的 API，不再直接碰 resession 内部；
---   * 以后要 fork / 换实现，只改这一个文件；
---   * 「我们的 schema」只在这里做读侧归一化，写侧仍由 extensions 负责。
+-- 这里不再依赖 resession。旧版本所有「存 A 打开成 B」的 bug 都来自
+-- resession 的全局会话模型（一个文件里塞所有 tab + 所有 buffer + 当前会话名），
+-- 现在每个项目一个文件，写入前不需要再猜归属：
+--
+--   <data>/tab_workspace/workspaces.json     工作空间定义（registry.lua）
+--   <data>/tab_workspace/projects/<id>.json  单个项目的快照（布局/buffer/cwd）
 --
 -- 分工：
---   store          —— 存取原语 + 对 resession 内部行为的修正
---   session.lua    —— 归属的导出/恢复（schema v2）
---   session_guard  —— 归属策略（fits）与 autosave 调度
---   workspace.lua  —— 用户动作
+--   store.lua     —— 存取原语 + 保存入口（save_tab / save_all）
+--   registry.lua  —— 工作空间定义与 tab 绑定
+--   snapshot.lua  —— 一个 tab 的快照捕获/恢复
+--   legacy.lua    —— 旧的 resession 会话文件导入
+--   session_guard —— autosave 调度（定时器 / 退出 / 切 tab）
 local M = {}
 
-local installed = false
-
----@class TabWorkspaceStoreConfig
----@field dir? string
+local uv = vim.uv or vim.loop
 
 local DEFAULT_CONFIG = {
-	dir = "session",
-
-	-- autosave 由 session_guard 实现（写前要校验会话归属），这里必须关掉。
-	autosave = { enabled = false },
-
-	-- 注意：不要包含 "buflisted"。buflisted 的唯一 owner 是 listed.lua
-	-- （会话载入结束后由 post_load 重排），resession 再存一份只会互相覆盖。
-	options = {
-		"binary",
-		"bufhidden",
-		"cmdheight",
-		"diff",
-		"filetype",
-		"modifiable",
-		"previewwindow",
-		"readonly",
-		"scrollbind",
-		"winfixheight",
-		"winfixwidth",
-	},
-
-	-- 保存侧的 buffer 口径与工作区一致（排除终端/面板/无名 buffer）
-	buf_filter = function(bufnr)
-		return require("tab_workspace.util").is_saved_buf(bufnr)
-	end,
-
-	load_detail = true,
-	load_order = "modification_time",
-
-	extensions = {
-		quickfix = {},
-		-- 默认 enable_in_tab = false 时 tab 作用域会话（<leader>lss）不会导出归属
-		tab_workspace = { enable_in_tab = true },
-		tab_terminal = {},
-	},
+	-- 相对路径按 stdpath("data") 解析；也可以传绝对路径（测试/多实例）
+	dir = "tab_workspace",
+	-- 旧版 resession 会话目录（只为迁移读取，不会写）
+	legacy_dir = "session",
 }
 
----@return table? resession
-function M.require()
-	local ok, resession = pcall(require, "resession")
-	return ok and resession or nil
+local config = vim.deepcopy(DEFAULT_CONFIG)
+local loading = false
+local post_load_hooks = {}
+
+-- ================= 路径 =================
+
+---@param dir string
+---@return string
+local function resolve_dir(dir)
+	if type(dir) == "string" and dir:sub(1, 1) == "/" then
+		return (dir:gsub("/+$", ""))
+	end
+	return vim.fs.joinpath(vim.fn.stdpath("data"), dir or "tab_workspace")
 end
 
+---@return string
+function M.dir()
+	return resolve_dir(config.dir)
+end
+
+---@return string
+function M.projects_dir()
+	return vim.fs.joinpath(M.dir(), "projects")
+end
+
+---@return string
+function M.workspaces_file()
+	return vim.fs.joinpath(M.dir(), "workspaces.json")
+end
+
+---@return string
+function M.imported_file()
+	return vim.fs.joinpath(M.dir(), "imported.json")
+end
+
+---@param project_id string
+---@return string
+function M.snapshot_file(project_id)
+	return vim.fs.joinpath(M.projects_dir(), tostring(project_id) .. ".json")
+end
+
+--- 旧版 resession 会话目录
+---@return string
+function M.legacy_dir()
+	local dir = config.legacy_dir or "session"
+	if vim.fn.fnamemodify(dir, ":p"):sub(1, 1) == "/" then
+		return vim.fn.fnamemodify(dir, ":p"):gsub("/+$", "")
+	end
+	return vim.fs.joinpath(vim.fn.stdpath("data"), dir)
+end
+
+-- ================= JSON =================
+
 ---@param path string
+---@return table?
+function M.read_json(path)
+	local fd = io.open(path, "r")
+	if not fd then
+		return nil
+	end
+	local raw = fd:read("*a")
+	fd:close()
+	if type(raw) ~= "string" or raw == "" then
+		return nil
+	end
+	local ok, data = pcall(vim.json.decode, raw)
+	return (ok and type(data) == "table") and data or nil
+end
+
+--- 原子写：先写 .tmp 再 rename，避免写一半被 kill 掉留下坏文件
+---@param path string
+---@param data table
+---@return boolean ok
+function M.write_json(path, data)
+	local ok, raw = pcall(vim.json.encode, data)
+	if not ok then
+		return false
+	end
+	vim.fn.mkdir(vim.fn.fnamemodify(path, ":h"), "p")
+	local tmp = path .. ".tmp"
+	local fd = io.open(tmp, "w")
+	if not fd then
+		return false
+	end
+	fd:write(raw)
+	fd:close()
+	local renamed = uv.fs_rename(tmp, path)
+	if not renamed then
+		os.remove(tmp)
+		return false
+	end
+	return true
+end
+
+--- 规范化目录：绝对路径、解析符号链接、去掉末尾 /
+---@param path? string
 ---@return string?
-local function norm(path)
+function M.norm(path)
 	if type(path) ~= "string" or path == "" then
 		return nil
 	end
-	path = path:gsub("/+$", "")
-	local ok, real = pcall(vim.uv.fs_realpath, path)
-	return (ok and real) or path
+	local abs = vim.fn.fnamemodify(vim.fn.expand(path), ":p")
+	local ok, real = pcall(uv.fs_realpath, abs)
+	return ((ok and real) or abs):gsub("/+$", "")
 end
 
-function M.sanitize_cwd(data)
-	if type(data) ~= "table" then
-		return data
-	end
-	local function valid(dir)
-		return type(dir) == "string" and dir ~= "" and vim.fn.isdirectory(dir) == 1
-	end
+-- ================= 快照读写 =================
 
-	local fallback
-	for _, tab in ipairs(data.tabs or {}) do
-		if type(tab) == "table" and valid(tab.cwd) then
-			fallback = tab.cwd
-			break
-		end
-	end
-	fallback = fallback or vim.fn.getcwd()
-
-	for _, tab in ipairs(data.tabs or {}) do
-		if type(tab) == "table" and type(tab.cwd) == "string" and not valid(tab.cwd) then
-			tab.cwd = nil
-		end
-	end
-
-	if type(data.global) == "table" then
-		if not valid(data.global.cwd) then
-			data.global.cwd = fallback
-		end
-	elseif fallback then
-		data.global = { cwd = fallback }
+---@param project_id string
+---@return table?
+function M.read_snapshot(project_id)
+	local data = M.read_json(M.snapshot_file(project_id))
+	if type(data) ~= "table" or type(data.root) ~= "string" or data.root == "" then
+		return nil
 	end
 	return data
 end
 
---- 载入侧的清洗（resession 没有 load 侧的 buffer filter）。
---
--- 它会对每个存下的 buffer 做 bufadd + bufload，而 bufload 一个 term:// 名字
--- 会把 shell 真拉起来（症状：加载旧会话时凭空打开一个终端）。
--- files.load_json_file 是 load 的唯一读入口，在这里洗一遍。
-function M.install_load_filter()
-	if installed then
-		return
-	end
-	local ok, files = pcall(require, "resession.files")
-	if not ok then
-		return
-	end
-	local load_json_file = files.load_json_file
-	files.load_json_file = function(path)
-		local data = load_json_file(path)
-		if type(data) == "table" then
-			pcall(require("tab_workspace.session").strip_terminal_bufs, data)
-			M.sanitize_cwd(data)
-		end
-		return data
-	end
-	installed = true
+---@param project_id string
+---@param data table
+---@return boolean
+function M.write_snapshot(project_id, data)
+	return M.write_json(M.snapshot_file(project_id), data)
 end
 
---- 载入后把「全局 cwd」归位到当前 tab 的根。
---
--- resession 保存的 global.cwd 其实是「保存时活动 tab 的根」（getcwd(-1, -1)），
--- 载入时却用它 :cd 整个实例；之后 :tabnew 或没有 tab-local 的窗口就会继承
--- 那个上一个项目的目录，表现为「切回来却落在别的项目」。
-function M.fix_global_cwd()
-	local ok, dir = pcall(vim.fn.getcwd)
-	if ok and type(dir) == "string" and dir ~= "" and vim.fn.isdirectory(dir) == 1 then
-		pcall(vim.api.nvim_set_current_dir, dir)
+---@param project_id string
+---@return boolean
+function M.delete_snapshot(project_id)
+	local path = M.snapshot_file(project_id)
+	local ok, err = os.remove(path)
+	if ok then
+		return true
 	end
+	return err ~= nil and vim.fn.filereadable(path) == 0
 end
 
---- 清掉残留的僵尸 term:// buffer（旧版本写入 / bufadd 造出的空壳）
-function M.clean_zombie_terms()
-	for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-		local name = vim.api.nvim_buf_get_name(bufnr)
-		if name:find("^term://") and vim.bo[bufnr].buftype == "" and not vim.b[bufnr].terminal_job_id then
-			pcall(vim.api.nvim_buf_delete, bufnr, { force = true })
-		end
-	end
-end
+-- ================= 保存 / 载入 =================
 
---- tab 作用域会话载入前：把当前 tab 变成 resession 眼中的「干净 tab」。
---
--- resession 对 tab 作用域会话走 open_clean_tab()：当前 tab 不是
--- 「单窗口 + 无名空 buffer」就 :tabnew，于是每载一次多一个 tab。
--- 这里先 only + :enew!，让 load 复用当前 tab；原有 buffer 仍留在 buffer 列表里，
--- 不删除、不丢改动（只是不再显示）。
-function M.reuse_current_tab()
-	if #vim.api.nvim_tabpage_list_wins(0) > 1 then
-		pcall(vim.cmd.only, { mods = { emsg_silent = true } })
+---@param tab integer
+---@return boolean
+local function is_empty_tab(tab)
+	local wins = vim.api.nvim_tabpage_list_wins(tab)
+	if #wins ~= 1 then
+		return false
 	end
-	local buf = vim.api.nvim_get_current_buf()
-	local lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
-	local is_clean = vim.api.nvim_buf_get_name(buf) == ""
+	local buf = vim.api.nvim_win_get_buf(wins[1])
+	return vim.api.nvim_buf_get_name(buf) == ""
 		and vim.bo[buf].buftype == ""
-		and #lines == 1
-		and lines[1] == ""
-	if is_clean then
-		return
-	end
-	pcall(vim.cmd.enew, { bang = true })
+		and not vim.bo[buf].modified
 end
 
---- 注册 store 自己需要的 post_load 钩子（cwd 归位 + 僵尸终端清理）
-function M.register_hooks()
-	local resession = M.require()
-	if not resession or type(resession.add_hook) ~= "function" then
-		return false
-	end
-	resession.add_hook("post_load", function()
-		vim.schedule(function()
-			pcall(M.fix_global_cwd)
-			pcall(M.clean_zombie_terms)
-		end)
-	end)
-	return true
-end
-
---- 完整初始化：setup + load 侧清洗 + 默认 hook。
----@param config? table 覆盖 DEFAULT_CONFIG 的字段
+--- 保存单个 tab 的快照。
+---
+--- 没绑定过的 tab 会先按当前根目录懒绑定（registry.ensure_tab）：
+--- 手动 :tabnew 开出来的 tab 也会被保存，不会因为「没走 new_workspace」而丢状态。
+---@param tab? integer
+---@param opts? { quiet?: boolean }
 ---@return boolean ok
-function M.setup(config)
-	local resession = M.require()
-	if not resession then
+---@return table? project
+function M.save_tab(tab, opts)
+	opts = opts or {}
+	tab = tab or vim.api.nvim_get_current_tabpage()
+	if not vim.api.nvim_tabpage_is_valid(tab) then
 		return false
 	end
-	local cfg = vim.tbl_deep_extend("force", DEFAULT_CONFIG, config or {})
-	-- 列表类字段整体替换，不要按索引深合并
-	if config and config.options then
-		cfg.options = config.options
+	local registry = require("tab_workspace.registry")
+	local ws_id = registry.binding(tab)
+	-- 干净空 tab 不值得为它创造一个工作空间
+	if not ws_id and is_empty_tab(tab) then
+		return false
 	end
-	resession.setup(cfg)
-	M.install_load_filter()
-	M.register_hooks()
-	return true
+	local ws, project = registry.ensure_tab(tab)
+	if not ws or not project then
+		return false
+	end
+	-- tab 的 cwd 被改到别处（:tcd / root 自动跟随）时，定义层跟着走，
+	-- 否则下次打开会回到旧根，而快照写的是新根。
+	local cwd = require("tab_workspace.root").cwd(tab)
+	if cwd and vim.fn.isdirectory(cwd) == 1 and M.norm(cwd) ~= M.norm(project.root) then
+		registry.set_project_root(project.id, cwd)
+		project = registry.get_project(project.id) or project
+	end
+	local snapshot = require("tab_workspace.snapshot")
+	local data = snapshot.capture(tab, project, ws)
+	if not M.write_snapshot(project.id, data) then
+		if not opts.quiet then
+			vim.notify("tab_workspace: failed to write snapshot for " .. project.root, vim.log.levels.WARN)
+		end
+		return false, project
+	end
+	return true, project
 end
 
--- ================= 业务 API =================
-
----@param name string
----@param opts? { dir?: string }
----@return string? path
-function M.session_file(name, opts)
-	local ok, util = pcall(require, "resession.util")
-	if not ok then
-		return nil
+--- 保存所有 tab（autosave / VimLeavePre / <leader>lss 的统一入口）
+---@param opts? { quiet?: boolean }
+function M.save_all(opts)
+	opts = opts or {}
+	for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+		pcall(M.save_tab, tab, opts)
 	end
-	local ok_path, path = pcall(util.get_session_file, name, (opts or {}).dir)
-	return ok_path and path or nil
+	pcall(require("tab_workspace.registry").save, require("tab_workspace.registry").load())
 end
 
---- 读会话文件（已含 terminal 清洗与 cwd 兜底）
----@param name string
----@param opts? { dir?: string }
----@return table?
-function M.read(name, opts)
-	local ok, files = pcall(require, "resession.files")
-	if not ok then
-		return nil
-	end
-	local path = M.session_file(name, opts)
-	if not path then
-		return nil
-	end
-	local ok_read, data = pcall(files.load_json_file, path)
-	return ok_read and type(data) == "table" and data or nil
-end
-
----@param opts? { dir?: string }
+--- 工作空间列表（名字，按 mru 降序）——给删除/调试 UI 用
 ---@return string[]
-function M.list(opts)
-	local resession = M.require()
-	if not resession then
-		return {}
+function M.list()
+	local names = {}
+	for _, ws in ipairs(require("tab_workspace.registry").list()) do
+		names[#names + 1] = ws.name
 	end
-	local ok, sessions = pcall(resession.list, opts)
-	return ok and type(sessions) == "table" and sessions or {}
+	return names
 end
 
----@param name string
----@param opts? { dir?: string }
----@return boolean ok
----@return string? err
-function M.delete(name, opts)
-	local resession = M.require()
-	if not resession then
-		return false, "resession unavailable"
-	end
-	local o = vim.tbl_extend("keep", opts or {}, { notify = false })
-	return pcall(resession.delete, name, o)
-end
-
+--- 当前 tab 所属工作空间的名字
 ---@return string?
 function M.current()
-	local resession = M.require()
-	if not resession then
+	local registry = require("tab_workspace.registry")
+	local ws_id = registry.binding(vim.api.nvim_get_current_tabpage())
+	if not ws_id then
 		return nil
 	end
-	local ok, name = pcall(resession.get_current)
-	return ok and name or nil
+	local ws = registry.get_by_id(ws_id)
+	return ws and ws.name or nil
 end
 
+--- 删除一个已保存的工作空间（定义 + 快照）；打开中的 tab 不受影响
+---@param name string
+---@return boolean ok
+---@return string? err
+function M.delete(name)
+	local registry = require("tab_workspace.registry")
+	local ws = registry.get(name)
+	if not ws then
+		return false, "workspace not found: " .. tostring(name)
+	end
+	return registry.delete(ws.id), nil
+end
+
+--- 载入工作空间（打开它的所有项目）。参数可以是 id 或名字。
+---@param name string
+---@param opts? table
+---@return boolean
+function M.load(name, opts)
+	return require("tab_workspace.workspace").open_workspace(name, opts)
+end
+
+--- 兼容旧 API：`save(name)` 等价于保存全部（快照按项目分文件，不再需要名字）
+---@param _ string?
+---@param opts? table
+function M.save(_, opts)
+	M.save_all(opts)
+end
+
+--- 是否正在恢复快照（期间不要 relist / 抢归属 / 删 buffer）
 ---@return boolean
 function M.is_loading()
-	local resession = M.require()
-	if not resession then
-		return false
-	end
-	local ok, loading = pcall(resession.is_loading)
-	return ok and loading or false
+	return loading
 end
 
----@param opts? table
-function M.save_all(opts)
-	local resession = M.require()
-	if not resession then
-		return
-	end
-	pcall(resession.save_all, opts)
+---@param value boolean
+function M.set_loading(value)
+	loading = value == true
 end
 
----@param name string
----@param opts? table
-function M.save(name, opts)
-	local resession = M.require()
-	if not resession then
-		return
-	end
-	pcall(resession.save, name, opts)
-end
-
----@param name string
----@param opts? table
-function M.save_tab(name, opts)
-	local resession = M.require()
-	if not resession then
-		return
-	end
-	pcall(resession.save_tab, name, opts)
-end
-
---- 载入会话：tab 作用域会话复用当前 tab，整会话默认 attach。
----@param name string
----@param opts? table
-function M.load(name, opts)
-	local resession = M.require()
-	if not resession then
-		return
-	end
-	local o = vim.tbl_extend("keep", opts or {}, { attach = true })
-	local data = M.read(name, o)
-	if type(data) == "table" and data.tab_scoped then
-		M.reuse_current_tab()
-	end
-	resession.load(name, o)
-end
-
---- 注册额外的 post_load 钩子
+--- 注册恢复完成钩子（宿主用来补渲染、同步本地配置）
 ---@param fn fun()
 function M.on_post_load(fn)
-	local resession = M.require()
-	if resession and type(resession.add_hook) == "function" then
-		resession.add_hook("post_load", fn)
+	if type(fn) == "function" then
+		post_load_hooks[#post_load_hooks + 1] = fn
 	end
 end
 
-M.norm = norm
+--- 快照恢复完成后触发所有钩子（在 schedule 里跑，等窗口真正就位）
+function M.emit_post_load()
+	vim.schedule(function()
+		for _, fn in ipairs(post_load_hooks) do
+			pcall(fn)
+		end
+	end)
+end
+
+--- 初始化：准备目录 + 导入旧 resession 会话
+---@param opts? { dir?: string, legacy_dir?: string }
+---@return boolean
+function M.setup(opts)
+	config = vim.tbl_extend("force", config, opts or {})
+	vim.fn.mkdir(M.projects_dir(), "p")
+	local ok, legacy = pcall(require, "tab_workspace.legacy")
+	if ok then
+		pcall(legacy.import_all)
+	end
+	return true
+end
 
 return M

@@ -1,25 +1,31 @@
 -- 每 tab 独立工作区：每个 tab 只显示自己的 buffer（bufferline 隔离），
--- 每个 tab 有独立 cwd（resession 会一并保存/恢复）。
+-- 每个 tab 有独立 cwd（快照会自动保存/恢复）。
+--
+-- 概念：工作空间（workspace）= 一组项目；项目（project）= 一个 tab + 一个主根。
+-- 会话内核自带，不依赖 resession。
 --
 -- 代码布局（lua/tab_workspace/）：
---   util.lua      —— buffer / 窗口 / 会话加载状态的判定
+--   util.lua      —— buffer / 窗口 / 加载状态的判定
 --   state.lua     —— buffer 归属表（tab -> bufnr 集合）、最近访问的 tab
 --   listed.lua    —— buflisted 同步（"listed = 当前 tab 可见" 的唯一实现）
 --   lifecycle.lua —— 关闭 buffer、清理已关闭 tab 的孤儿 buffer
---   session.lua   —— resession 扩展的归属导出/恢复
+--   registry.lua  —— 工作空间定义（workspaces.json）与 tab ↔ 项目绑定
+--   store.lua     —— 路径 / JSON 原子写 / 项目快照读写 / save_all
+--   snapshot.lua  —— 一个 tab 的布局+buffer 捕获与恢复
+--   session.lua   —— 归属（ownership）恢复；保留旧 export API
+--   legacy.lua    —— 旧 resession 会话文件的一次性导入
 --   lsp.lua       —— 每 tab 的 LSP 生命周期
 --   root.lua      —— 按当前文件判定项目根（marker / LSP）并自动切 tab 根目录
---   workspace.lua —— 切根目录、新建/关闭/切换工作区、保存/载入会话
---   session_guard.lua —— 会话归属校验与 autosave 策略
---   store.lua     —— 唯一一处 resession 适配层（setup/读写/load 侧修正）
+--   workspace.lua —— 切根目录、打开/关闭工作空间与项目、选择器
+--   session_guard.lua —— autosave 调度（定时器 / 退出 / 切 tab）
 --   local_settings.lua —— 工作区本地配置（<根>/.nvim.lua）的加载与回滚
 --   cwd_guard.lua —— cwd 失效（目录被删）的自愈：启动时 + 切 tab 时
--- 本文件只留公共 API 与 setup/autocmd/resession 挂接。
+-- 本文件只留公共 API 与 setup/autocmd 挂接。
 local util = require("tab_workspace.util")
 local state = require("tab_workspace.state")
 local listed = require("tab_workspace.listed")
 local lifecycle = require("tab_workspace.lifecycle")
-local session = require("tab_workspace.session")
+local store = require("tab_workspace.store")
 local lsp = require("tab_workspace.lsp")
 local workspace = require("tab_workspace.workspace")
 local root = require("tab_workspace.root")
@@ -34,8 +40,8 @@ M.config = {}
 
 local GROUP = "TabWorkspace"
 
--- 是否已在 setup 里挂过 resession 钩子
-local attached = false
+-- 恢复完成后的钩子是否已注册（setup 只跑一次）
+local hooks_installed = false
 
 -- 公共 API：只留「操作/查询工作区状态」的入口，实现委托给内部模块。
 -- 纯谓词（is_float_win、is_managed_buf 等）在 tab_workspace.util 里，不在这里重复。
@@ -44,7 +50,14 @@ M.tab_items = workspace.tab_items
 M.goto_tab = workspace.goto_tab
 M.alternate = workspace.alternate
 M.new_workspace = workspace.new_workspace
+M.add_project = workspace.add_project
+M.open_workspace = workspace.open_workspace
+M.open_project = workspace.open_project
+M.workspaces = workspace.workspaces
+M.current_workspace = workspace.current_workspace
+M.close_project = workspace.close_project
 M.close_workspace = workspace.close_workspace
+M.delete_workspace = workspace.delete_workspace
 M.rename_workspace = workspace.rename_workspace
 M.set_workspace_name = workspace.set_workspace_name
 M.workspace_name = root.name
@@ -80,6 +93,7 @@ M.guard_cwd = cwd_guard.ensure
 ---@field excluded_filetypes table<string, boolean>? 不参与工作区归属的 filetype
 ---@field takeover_exrc boolean 是否接管 'exrc'（默认 false；工作区配置模块会关掉它)
 ---@field guard_cwd boolean cwd 失效（目录被删）时是否自动切到有效目录（默认 true）
+---@field store? { dir?: string, legacy_dir?: string } 会话内核配置（dir 相对 stdpath("data")，也可传绝对路径）
 
 ---@param opts? TabWorkspaceConfig
 function M.setup(opts)
@@ -94,6 +108,15 @@ function M.setup(opts)
 	}, M.config or {}, opts or {})
 	-- 必须最先跑：cwd 失效时，后面每个 setup 里读 cwd 的插件都会连环报错
 	cwd_guard.setup({ enabled = M.config.guard_cwd })
+	-- 会话内核：准备目录 + 导入旧的 resession 会话（幂等）
+	store.setup(M.config.store)
+	if not hooks_installed then
+		hooks_installed = true
+		-- 快照恢复结束后：各 tab 的根已就位，项目本地配置跟着落位
+		store.on_post_load(function()
+			local_settings.sync()
+		end)
+	end
 	lsp.configure(M.config)
 	root.setup({ enabled = M.config.auto_root, markers = M.config.root_markers })
 	listed.configure({ hide_in_bar = M.config.hide_in_bar, on_change = M.config.on_change })
@@ -219,31 +242,10 @@ function M.setup(opts)
 	})
 end
 
---- 挂接 resession 的扩展保存/恢复钩子（只需调用一次）
+--- 兼容旧 API：会话内核已内置，不再需要挂接 resession。
+--- 宿主键位里若还留着 `require("tab_workspace").attach_resession()` 的调用，直接返回 true。
 ---@return boolean ok
 function M.attach_resession()
-	if attached then
-		return true
-	end
-
-	local ok, resession = pcall(require, "resession")
-	if not ok then
-		return false
-	end
-	if type(resession.add_hook) ~= "function" then
-		vim.notify("resession.add_hook unavailable, workspace restore skipped", vim.log.levels.WARN)
-		return false
-	end
-
-	-- 用 post_load 而不是扩展的 on_post_load：后者在 resession 仍然 is_loading()
-	-- 时调用，relist 会被挡掉，bufferline 会先把所有 tab 的 buffer 画出来。
-	resession.add_hook("post_load", function()
-		session.on_post_load()
-		-- 会话恢复会切换各 tab 的根，配置要跟着落到最终的工作区
-		local_settings.sync()
-	end)
-
-	attached = true
 	return true
 end
 

@@ -49,63 +49,33 @@ local function cwd()
 	return real(vim.fn.getcwd())
 end
 
-local ok_resession, resession = pcall(require, "resession")
 local ok_neotree, neotree = pcall(require, "neo-tree")
-if not (ok_resession and ok_neotree) then
-	print("skip: 需要 resession 与 neo-tree")
+if not ok_neotree then
+	print("skip: 需要 neo-tree")
 	vim.cmd("qall!")
 	os.exit(0)
 end
 
 local base = vim.fn.tempname()
 local A, B, C = base .. "/projA", base .. "/projB", base .. "/projC"
-local sessions = base .. "/sessions"
-for _, dir in ipairs({ A, B, C, sessions }) do
+local data = base .. "/data"
+for _, dir in ipairs({ A, B, C, data }) do
 	mkdirp(dir)
 end
 write_file(A .. "/a.txt", { "a" })
 write_file(B .. "/b.txt", { "b" })
 write_file(C .. "/c.txt", { "c" })
 
--- 会话落到临时目录，绝不碰真实 ~/.local/share/nvim/session
-local files = require("resession.files")
-files.get_stdpath_filename = function(_, _)
-	return sessions
-end
-
-local function session_path(name)
-	return sessions .. "/" .. name .. ".json"
-end
-
-local function read_raw(name)
-	local ok, data = pcall(function()
-		local f = assert(io.open(session_path(name)))
-		local s = f:read("*a")
-		f:close()
-		return vim.json.decode(s)
-	end)
-	return ok and data or nil
-end
-
--- 与运行期同款载入清洗（store 里唯一实现）
-require("tab_workspace.store").install_load_filter()
-
-resession.setup({
-	dir = "session",
-	autosave = { enabled = false },
-	load_detail = false,
-	buf_filter = function(bufnr)
-		return require("tab_workspace.util").is_saved_buf(bufnr)
-	end,
-	extensions = { tab_workspace = { enable_in_tab = true } },
-})
-
 neotree.setup({ sources = { "filesystem", "tab_workspace.integrations.neo_tree" } })
 
 local tw = require("tab_workspace")
-tw.setup({ auto_root = false })
-tw.attach_resession()
+tw.setup({
+	auto_root = false,
+	store = { dir = data, legacy_dir = "none" },
+})
 
+local store = require("tab_workspace.store")
+local registry = require("tab_workspace.registry")
 local roots = require("tab_workspace.roots")
 local state = require("tab_workspace.state")
 local workspace = require("tab_workspace.workspace")
@@ -113,9 +83,12 @@ local manager = require("neo-tree.sources.manager")
 
 vim.notify = function() end
 
+-- 关掉所有 tab（绑定随之消失）再开一个干净 tab，等价于用户关掉工作空间后重开
 local function reset()
+	pcall(vim.cmd, "tabnew")
 	pcall(vim.cmd, "silent! tabonly")
-	pcall(vim.cmd, "enew!")
+	pcall(vim.cmd, "silent! only")
+	pcall(vim.cmd, "silent! enew!")
 	local cur = vim.api.nvim_get_current_buf()
 	for _, b in ipairs(vim.api.nvim_list_bufs()) do
 		if b ~= cur and vim.api.nvim_buf_is_valid(b) then
@@ -217,20 +190,20 @@ check(vim.bo[buf_b].buflisted, "当前 tab 里 b.txt 应 listed")
 -- 3. 会话往返：辅助根跟着会话走
 ----------------------------------------------------------------------
 
-resession.save("S_MR", { notify = false })
-local saved = read_raw("S_MR")
-check(saved ~= nil, "会话文件应写入")
-local entry = saved and saved.tab_workspace and saved.tab_workspace.list and saved.tab_workspace.list[1]
-check(entry ~= nil, "会话应有 tab 段落")
+store.save_tab()
+local ws, project = registry.ensure_tab(tab())
+check(ws ~= nil and project ~= nil, "当前 tab 应绑定到工作空间")
+local saved = store.read_snapshot(project.id)
+check(saved ~= nil, "快照应写入")
 check(
-	type(entry.aux) == "table" and #entry.aux == 1 and real(entry.aux[1]) == real(B),
-	"会话应记录辅助根 projB，实际 " .. vim.inspect(entry and entry.aux)
+	type(saved.aux) == "table" and #saved.aux == 1 and real(saved.aux[1]) == real(B),
+	"快照应记录辅助根 projB，实际 " .. vim.inspect(saved and saved.aux)
 )
 
 reset()
 tcd(C)
 edit(C .. "/c.txt")
-workspace.load_session("S_MR", { attach = true })
+check(workspace.open_workspace(ws.id) == true, "打开工作空间应成功")
 check(cwd() == real(A), "载入后主根应是 projA，实际 " .. cwd())
 check(#roots.aux(tab()) == 1 and real(roots.aux(tab())[1]) == real(B), "载入后辅助根应恢复为 projB")
 local names = {}
@@ -289,16 +262,9 @@ end, 20)
 check(#roots.aux(tab()) == 0, "卸载后辅助根应为空")
 check(#tree_root() == 1, ("卸载后多根树应只剩主根，实际 %d"):format(#tree_root()))
 
-workspace.save_session()
-local after = read_raw("S_MR")
-check(
-	after
-		and after.tab_workspace
-		and after.tab_workspace.list
-		and after.tab_workspace.list[1]
-		and after.tab_workspace.list[1].aux == nil,
-	"辅助根全部卸载后会话不应再写 aux"
-)
+store.save_tab()
+local after = store.read_snapshot(project.id)
+check(after and after.aux == nil, "辅助根全部卸载后快照不应再写 aux")
 
 ----------------------------------------------------------------------
 -- 收尾

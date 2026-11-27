@@ -1,41 +1,20 @@
--- 会话（resession）视角的工作区状态：导出每 tab 的 buffer 归属，恢复后重建。
+-- 归属（ownership）：快照恢复后，把 buffer 归到正确的 tab，再交给 listed.relist。
 --
--- 时序（resession 的实现细节）：扩展的 on_post_load 在仍然 is_loading() 的时候
--- 调用，此时 relist 会被 util.resession_loading() 挡掉；is_loading() 变 false
--- 之后才 dispatch("post_load") 钩子。所以这里分两步：
---   on_session_restore  —— 记录归属，不动 buflisted
---   on_post_load        —— 加载真正结束后再 relist
+-- 以前这个模块是 resession 扩展的入口（export / on_session_restore），
+-- 现在会话内核自带，export 只作为兼容 API 保留（宿主若有旧扩展仍能调用）。
 local util = require("tab_workspace.util")
 local state = require("tab_workspace.state")
 local listed = require("tab_workspace.listed")
 
 local M = {}
 
--- 恢复时已记下归属，等 resession 真正结束加载后再 relist
-local pending = false
-
--- 会话里 tab_workspace 数据的格式版本。
--- v1（旧）：{ ["1"] = {bufname, ...}, ["2"] = {...} } —— 以 tab 序号为键。
---   tab 作用域会话从 tab2 存、在 tab1 载入时键对不上，归属只能整体丢掉。
--- v2：{ v = 2, scoped = bool, list = { { root = ..., names = {bufname...}, aux = {dir...} }, ... } }
---   按 tab 顺序存数组，载入时按顺序对回 tab，序号如何变都不影响。
---   aux（可选）= 这个工作区的辅助根；缺省表示单根（兼容旧文件）。
 local FORMAT = 2
 
---- tab 的根目录（统一走 root.cwd，避免多份 getcwd 实现）
----@param tab integer
----@return string
-local function tab_root(tab)
-	return require("tab_workspace.root").cwd(tab)
-end
-
---- 某个 tab 的 buffer 名（已过滤终端/面板/无名 buffer）
 ---@param tab integer
 ---@return string[]
 local function owned_names(tab)
 	local names = {}
 	for bufnr in pairs(state.owned(tab) or {}) do
-		-- 终端 / 面板 buffer 不进会话：进程没法存盘，恢复出来是死 buffer
 		if util.is_saved_buf(bufnr) then
 			names[#names + 1] = vim.api.nvim_buf_get_name(bufnr)
 		end
@@ -44,7 +23,6 @@ local function owned_names(tab)
 	return names
 end
 
---- 某个 tab 的辅助根（没有就返回 nil，不往会话文件里写空表）
 ---@param tab integer
 ---@return string[]?
 local function tab_aux(tab)
@@ -56,109 +34,61 @@ local function tab_aux(tab)
 	return #dirs > 0 and dirs or nil
 end
 
---- 导出 buffer 归属，供 resession 扩展写进会话文件。
----@param tabpage? integer 只导出这一个 tab（tab 作用域会话），nil = 导出全部
+--- 兼容 API：导出某个 tab（或全部 tab）的归属。
+---@param tabpage? integer
 ---@return table
 function M.export(tabpage)
-	if tabpage then
+	local function entry(tab)
 		return {
-			v = FORMAT,
-			scoped = true,
-			list = { { root = tab_root(tabpage), names = owned_names(tabpage), aux = tab_aux(tabpage) } },
+			root = require("tab_workspace.root").cwd(tab),
+			names = owned_names(tab),
+			aux = tab_aux(tab),
 		}
+	end
+	if tabpage then
+		return { v = FORMAT, scoped = true, list = { entry(tabpage) } }
 	end
 	local list = {}
 	for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
-		list[#list + 1] = { root = tab_root(tab), names = owned_names(tab), aux = tab_aux(tab) }
+		list[#list + 1] = entry(tab)
 	end
 	return { v = FORMAT, list = list }
 end
 
---- 用会话里的归属替换当前归属表（不 relist）。
----@param map? table
----@return boolean 是否记录了归属
-function M.restore(map)
-	if type(map) ~= "table" or next(map) == nil then
-		pending = false
-		return false
-	end
-
-	local byname = {}
-	for _, bufnr in ipairs(vim.api.nvim_list_bufs()) do
-		local name = vim.api.nvim_buf_get_name(bufnr)
-		if name ~= "" then
-			byname[name] = bufnr
-			byname[vim.fn.fnamemodify(name, ":p")] = bufnr
-		end
-	end
-
-	local restored, matched = {}, 0
-
-	---@param tab integer
-	---@param names? string[]
-	local function assign(tab, names)
-		if type(names) ~= "table" then
-			return
-		end
-		local set = {}
-		for _, name in ipairs(names) do
-			local bufnr = byname[name] or byname[vim.fn.fnamemodify(name, ":p")]
-			if bufnr then
+--- 快照恢复后重建归属：只动这个 tab，其他 tab 的归属原样保留。
+---@param tab integer
+---@param data? table 快照（含 bufs）
+function M.claim(tab, data)
+	local set = {}
+	for _, buf in ipairs((data and data.bufs) or {}) do
+		if type(buf.name) == "string" and buf.name ~= "" then
+			local bufnr = vim.fn.bufnr(buf.name)
+			if bufnr > 0 and util.is_saved_buf(bufnr) then
 				set[bufnr] = true
-				matched = matched + 1
-			end
-		end
-		if next(set) then
-			restored[tab] = set
-		end
-	end
-
-	---@param tab integer
-	---@param entry table
-	local function restore_entry(tab, entry)
-		assign(tab, entry.names)
-		if type(entry.aux) == "table" then
-			local ok, roots = pcall(require, "tab_workspace.roots")
-			if ok then
-				roots.set(tab, entry.aux)
 			end
 		end
 	end
-
-	if map.v == FORMAT and type(map.list) == "table" then
-		if map.scoped then
-			-- tab 作用域会话：归属属于「被载入的那个 tab」，按顺序取第一项
-			local entry = map.list[1]
-			if entry then
-				restore_entry(vim.api.nvim_get_current_tabpage(), entry)
+	-- 合并（state.replace 是整表替换，别把别的 tab 一起清了）
+	local merged = {}
+	for _, other in ipairs(vim.api.nvim_list_tabpages()) do
+		if other ~= tab then
+			local copy = {}
+			for bufnr in pairs(state.owned(other) or {}) do
+				copy[bufnr] = true
 			end
-		else
-			for i, tab in ipairs(vim.api.nvim_list_tabpages()) do
-				local entry = map.list[i]
-				if entry then
-					restore_entry(tab, entry)
-				end
-			end
-		end
-	else
-		-- 旧格式（tab 序号为键）：按当前序号尽力匹配
-		for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
-			assign(tab, map[tostring(vim.api.nvim_tabpage_get_number(tab))])
+			merged[other] = copy
 		end
 	end
+	merged[tab] = set
+	state.replace(merged)
 
-	-- 一个都对不上（会话里的文件都被删了）：交给重建兜底
-	if matched == 0 then
-		pending = false
-		return false
+	-- 窗口里显示的 buffer 也归它（面板/浮窗由 state 自己排除）
+	for _, bufnr in ipairs(state.window_buffers(tab)) do
+		state.claim(tab, bufnr)
 	end
-
-	state.replace(restored)
-	pending = true
-	return true
 end
 
---- 按当前窗口布局重建归属（没有可用导入信息时的兜底）
+--- 按当前窗口布局重建归属（快照不可用时的兜底）
 function M.rebuild()
 	state.reset()
 	for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
@@ -169,103 +99,15 @@ function M.rebuild()
 	listed.relist()
 end
 
---- resession 扩展 on_post_load：此时仍在加载，只记录归属
----@param data? table<string, string[]>
-function M.on_session_restore(data)
-	M.restore(data)
+--- 兼容旧扩展的入口：忽略参数，交给调用方在恢复完成后调 on_post_load
+---@param _ table?
+function M.on_session_restore(_)
+	-- 会话内核已直接调用 session.claim，这里什么都不用做
 end
 
---- 从会话数据里剔除终端 buffer。
----
---- 为什么要做：resession 载入时会对每个存下的 buffer 做 bufadd + bufload，而 bufload 一个
---- `term://` 名字的 buffer 是会把 shell 真拉起来的。旧会话（以及带僵尸 term:// buffer 的会话）
---- 里有这类条目，表现就是「加载会话时凭空打开一个终端」。
---- resession 只给 save 提供了 buf_filter，load 没有对应钩子，所以在唯一的读入口
---- （files.load_json_file 的包装，见 lua/tab_workspace/store.lua）上洗一遍。
----@param data table
----@return table
-function M.strip_terminal_bufs(data)
-	local function is_term(name)
-		return type(name) == "string" and name:find("^term://") ~= nil
-	end
-
-	if type(data.buffers) == "table" then
-		local keep = {}
-		for _, buf in ipairs(data.buffers) do
-			if not (type(buf) == "table" and is_term(buf.name)) then
-				keep[#keep + 1] = buf
-			end
-		end
-		data.buffers = keep
-	end
-
-	if type(data.tab_workspace) == "table" then
-		local function clean(names)
-			local keep = {}
-			for _, name in ipairs(names) do
-				if not is_term(name) then
-					keep[#keep + 1] = name
-				end
-			end
-			return keep
-		end
-		if data.tab_workspace.v == FORMAT and type(data.tab_workspace.list) == "table" then
-			for _, entry in ipairs(data.tab_workspace.list) do
-				if type(entry) == "table" and type(entry.names) == "table" then
-					entry.names = clean(entry.names)
-				end
-			end
-		else
-			for key, names in pairs(data.tab_workspace) do
-				if type(names) == "table" then
-					data.tab_workspace[key] = clean(names)
-				end
-			end
-		end
-	end
-
-	-- 窗口布局里的叶子也不能指向 term://（wins 可能是 false 或嵌套的分割树）
-	local function clean_layout(node, term_found)
-		if type(node) ~= "table" then
-			return node
-		end
-		if node[1] == "leaf" then
-			local win = node[2]
-			if type(win) == "table" and is_term(win.bufname) then
-				term_found[1] = true
-			end
-			return node
-		end
-		for _, child in ipairs(node[2] or {}) do
-			clean_layout(child, term_found)
-		end
-		return node
-	end
-
-	if type(data.tabs) == "table" then
-		for _, tab in ipairs(data.tabs) do
-			if type(tab) == "table" and type(tab.wins) == "table" then
-				local found = { false }
-				clean_layout(tab.wins, found)
-				-- 整个 tab 只有终端窗口：丢掉布局，交给 resession 的默认单窗口处理
-				if found[1] and tab.wins[1] == "leaf" then
-					tab.wins = false
-				end
-			end
-		end
-	end
-
-	return data
-end
-
---- resession 的 post_load 钩子：加载已结束，可以安全地重排 buflisted
+--- 恢复完成：重排 buflisted（唯一实现仍在 listed.lua）
 function M.on_post_load()
-	if pending then
-		pending = false
-		listed.relist()
-	else
-		M.rebuild()
-	end
+	listed.relist()
 end
 
 return M

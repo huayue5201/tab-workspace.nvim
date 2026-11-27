@@ -33,7 +33,8 @@ for _, name in ipairs({ "proj_a", "proj_b", "proj_c" }) do
 	vim.fn.mkdir(dirs[name], "p")
 end
 
-ws.setup({ guard_cwd = false })
+-- 会话内核落到临时目录：测试绝不读写真实 ~/.local/share/nvim
+ws.setup({ guard_cwd = false, store = { dir = base .. "/data", legacy_dir = "none" } })
 
 local function new_tab(dir)
 	vim.cmd("tabnew")
@@ -114,7 +115,7 @@ check(prompt == "Workspace", "picker 用注入的 select")
 check(vim.api.nvim_get_current_tabpage() == tab_b, "picker 选中 tab 即切过去")
 check(#seen == 4 and seen[#seen].kind == "new", "列表 = 3 个工作区 + 打开新目录")
 check(formatted[1]:find("proj_c", 1, true) ~= nil, "format_item 带工作区名")
-check(formatted[#formatted] == "+ Open directory…", "末项是打开新目录")
+check(formatted[#formatted] == "+ Open new workspace…", "末项是打开新工作空间")
 
 -- 取消选择不应改变当前 tab
 ws.picker({

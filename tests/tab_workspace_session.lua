@@ -1,35 +1,25 @@
--- 用户视角的行为测试：会话保存/载入不会「存 A 打开成 B」（resession + tab_workspace）。
+-- 用户视角的行为测试：快照保存/打开不会「存 A 打开成 B」，也不会多开 tab。
 --
 --   nvim --headless -u NONE -l tests/tab_workspace_session.lua
 --
 -- 覆盖：
---   * 载入 A 后去 B 干活：save_session / autosave 拒绝覆盖 A.json（归属校验）
---   * 同一项目内继续干活：正常保存
---   * 会话文件里的 global.cwd / tab.cwd 已失效：载入不抛 E344，仍能恢复
---   * tab 作用域会话载入复用当前 tab（不堆 tab），cwd 落到会话的根
---   * 归属导出为按 tab 顺序的数组（v2），tab 作用域只导出当前 tab
---   * 旧格式（tab 序号为键）仍能恢复归属
+--   * 两个 tab 各自保存 → 各自一份快照，绝不串项目 buffer
+--   * 同项目内继续干活：新 buffer 会被保存
+--   * 快照里的根目录已失效：打开不抛 E344，cwd 落到有效目录
+--   * 打开工作空间：干净 tab 上就地恢复（不再多开一个空 tab），重复打开不堆 tab
+--   * 工作空间 = 多个项目：一起打开、各自一个 tab、聚焦上次 active 的项目
+--   * 恢复后 buflisted 只包含本项目的 buffer
+--   * 归属（ownership）按 tab 隔离，claim 不影响别的 tab
+--   * 旧 resession 会话文件能被一次性导入
 --
 -- 退出码：有失败 1，全通过 0。
 
 vim.opt.rtp:prepend(vim.fn.getcwd())
 
-local pack = vim.fn.stdpath("data") .. "/site/pack/core/opt/resession.nvim"
-if vim.fn.isdirectory(pack) == 1 then
-	vim.opt.rtp:prepend(pack)
-end
-
-local ok_resession, resession = pcall(require, "resession")
-if not ok_resession then
-	print("skip: resession 未安装（" .. pack .. "）")
-	vim.cmd("qall!")
-	os.exit(0)
-end
-
 local uv = vim.uv or vim.loop
 local fails = {}
-local notes = {}
 local orig_notify = vim.notify
+vim.notify = function() end
 
 local function check(cond, msg)
 	if not cond then
@@ -51,6 +41,10 @@ local function touch(path)
 	fd:close()
 end
 
+local function write_file(path, lines)
+	vim.fn.writefile(lines, path)
+end
+
 local function cwd()
 	return real(vim.fn.getcwd())
 end
@@ -63,68 +57,59 @@ local function current_name()
 	return vim.api.nvim_buf_get_name(0)
 end
 
+local function listed_names()
+	local names = {}
+	for _, info in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+		if info.name ~= "" then
+			names[#names + 1] = vim.fn.fnamemodify(info.name, ":t")
+		end
+	end
+	table.sort(names)
+	return names
+end
+
 local base = vim.fn.tempname()
 local A, B = base .. "/projA", base .. "/projB"
-local sessions = base .. "/sessions"
-mkdirp(A)
-mkdirp(B)
-mkdirp(sessions)
+local data = base .. "/data"
+for _, dir in ipairs({ A, B, data }) do
+	mkdirp(dir)
+end
 touch(A .. "/a1.txt")
 touch(A .. "/a2.txt")
 touch(B .. "/b1.txt")
 
--- 把 resession 的会话目录指到临时目录，绝不碰真实 ~/.local/share/nvim/session
-local files = require("resession.files")
-files.get_stdpath_filename = function(_, _)
-	return sessions
-end
-
-local function session_path(name)
-	return sessions .. "/" .. name .. ".json"
-end
-
-local function read_raw(name)
-	local ok, data = pcall(function()
-		local f = assert(io.open(session_path(name)))
-		local s = f:read("*a")
-		f:close()
-		return vim.json.decode(s)
-	end)
-	return ok and data or nil
-end
-
--- 安装和运行期同款的 load 侧清洗（store 唯一实现），测试才走真实路径
-require("tab_workspace.store").install_load_filter()
-
-resession.setup({
-	dir = "session",
-	autosave = { enabled = false },
-	load_detail = false,
-	buf_filter = function(bufnr)
-		return require("tab_workspace.util").is_saved_buf(bufnr)
-	end,
-	extensions = { tab_workspace = { enable_in_tab = true } },
+local tw = require("tab_workspace")
+tw.setup({
+	auto_root = false,
+	store = { dir = data, legacy_dir = "none" },
 })
 
-local tw = require("tab_workspace")
-tw.setup({ auto_root = false })
-tw.attach_resession()
-
-local guard = require("tab_workspace.session_guard")
+local store = require("tab_workspace.store")
+local registry = require("tab_workspace.registry")
+local snapshot = require("tab_workspace.snapshot")
 local workspace = require("tab_workspace.workspace")
 local session = require("tab_workspace.session")
 local state = require("tab_workspace.state")
+local roots = require("tab_workspace.roots")
+local legacy = require("tab_workspace.legacy")
 
+-- 关掉所有 tab（绑定随之消失）再开一个干净 tab，等价于用户关掉工作空间后重开
 local function reset()
+	pcall(vim.cmd, "tabnew")
 	pcall(vim.cmd, "silent! tabonly")
-	pcall(vim.cmd, "enew!")
+	pcall(vim.cmd, "silent! only")
+	pcall(vim.cmd, "silent! enew!")
 	local cur = vim.api.nvim_get_current_buf()
 	for _, b in ipairs(vim.api.nvim_list_bufs()) do
 		if b ~= cur and vim.api.nvim_buf_is_valid(b) then
 			pcall(vim.api.nvim_buf_delete, b, { force = true })
 		end
 	end
+	for _, tab in ipairs(vim.api.nvim_list_tabpages()) do
+		roots.clear(tab)
+	end
 	state.reset()
+	pcall(vim.cmd.tcd, { args = { "/" } })
 end
 
 local function edit(path)
@@ -135,124 +120,144 @@ local function tcd(dir)
 	vim.cmd.tcd({ args = { dir } })
 end
 
-local warned = {}
-vim.notify = function(msg, level)
-	warned[#warned + 1] = { msg = msg, level = level }
+local function snapshot_of(project_id)
+	return store.read_snapshot(project_id)
 end
 
-----------------------------------------------------------------------
--- 1. 载入 A 后去 B 干活：不能把 B 写进 A.json
-----------------------------------------------------------------------
-
-reset()
-tcd(A)
-edit(A .. "/a1.txt")
-resession.save("SA", { notify = false })
-local before = read_raw("SA")
-check(before ~= nil, "SA.json 应已写入")
-
-tcd(B)
-edit(B .. "/b1.txt")
-warned = {}
-workspace.save_session()
-local after = read_raw("SA")
-
-check(
-	#after.buffers == #before.buffers,
-	("跨项目 save_session 不应改写 SA 的 buffer（%d → %d）"):format(#before.buffers, #after.buffers)
-)
-check(real(after.tabs[1].cwd) == real(A), "SA 的 tab cwd 应仍是 projA，实际 " .. tostring(after.tabs[1].cwd))
-local warned_guard = false
-for _, w in ipairs(warned) do
-	if w.level == vim.log.levels.WARN then
-		warned_guard = true
+local function only_project(bufs, want)
+	local names = {}
+	for _, b in ipairs(bufs or {}) do
+		names[#names + 1] = vim.fn.fnamemodify(b.name, ":t")
 	end
+	table.sort(names)
+	check(vim.deep_equal(names, want), ("快照 buffer 应为 %s，实际 %s"):format(table.concat(want, ","), table.concat(names, ",")))
 end
-check(warned_guard, "拒绝覆盖时应给出 WARN 提示")
-
--- autosave 走同一条守卫：也不应覆盖
-warned = {}
-guard.autosave({ notify = false })
-local after_auto = read_raw("SA")
-check(#after_auto.buffers == #before.buffers, "autosave 也不应把 B 写进 SA")
-check(#warned == 0, "autosave 被拒绝时应静默（不打扰）")
 
 ----------------------------------------------------------------------
--- 2. 同一项目内继续干活：正常保存
+-- 1. 两个 tab 各自保存：不串项目
 ----------------------------------------------------------------------
 
 reset()
 tcd(A)
 edit(A .. "/a1.txt")
-resession.save("SB", { notify = false })
 edit(A .. "/a2.txt")
-workspace.save_session()
-local sb = read_raw("SB")
-check(#sb.buffers == 2, ("同项目内 save_session 应保存两个 buffer，实际 %d"):format(#sb.buffers))
+store.save_tab()
+local ws_a = registry.ensure_tab(vim.api.nvim_get_current_tabpage())
+local proj_a = ws_a.projects[1]
 
-----------------------------------------------------------------------
--- 3. 会话文件不存在：按新会话处理
-----------------------------------------------------------------------
-
-check(guard.fits("no_such_session") == true, "不存在的会话应允许写入")
-check(guard.fits("SB") == true, "当前就在 projA，SB 应允许覆盖")
-
-----------------------------------------------------------------------
--- 4. 会话里的目录已失效：载入不应抛 E344
-----------------------------------------------------------------------
-
-reset()
-tcd(A)
-edit(A .. "/a1.txt")
-resession.save("SC", { notify = false })
-local sc = read_raw("SC")
-sc.global.cwd = base .. "/gone_global"
-sc.tabs[1].cwd = base .. "/gone_tab"
-local f = assert(io.open(session_path("SC"), "w"))
-f:write(vim.json.encode(sc))
-f:close()
-
-reset()
-tcd(B)
-local ok_load, err = pcall(resession.load, "SC", { attach = false })
-check(ok_load, "global.cwd 失效时 load 不应抛错: " .. tostring(err))
-check(vim.fn.isdirectory(vim.fn.getcwd()) == 1, "载入后 cwd 应是有效目录，实际 " .. vim.fn.getcwd())
-check(current_name():find("a1%.txt$") ~= nil, "应恢复 a1.txt，实际 " .. current_name())
-
-----------------------------------------------------------------------
--- 5. tab 作用域会话：复用当前 tab，不堆 tab
-----------------------------------------------------------------------
-
-reset()
-tcd(A)
-edit(A .. "/a1.txt")
 vim.cmd.tabnew()
 tcd(B)
 edit(B .. "/b1.txt")
-resession.save_tab("TAB_S", { notify = false })
-local scoped_data = read_raw("TAB_S")
-check(scoped_data.tab_scoped == true, "TAB_S 应是 tab 作用域会话")
-check(
-	type(scoped_data.tab_workspace) == "table" and scoped_data.tab_workspace.scoped == true,
-	"tab 作用域会话的归属应标记 scoped"
-)
-check(#(scoped_data.tab_workspace.list or {}) == 1, "tab 作用域会话只导出当前 tab 的归属")
+store.save_tab()
+local ws_b = registry.ensure_tab(vim.api.nvim_get_current_tabpage())
+local proj_b = ws_b.projects[1]
 
-vim.cmd("tabfirst")
-local n0 = tabcount()
-workspace.load_session("TAB_S", { attach = true })
-check(
-	tabcount() == n0,
-	("载入 tab 作用域会话应复用当前 tab（期望 %d 个 tab，实际 %d）"):format(n0, tabcount())
-)
-check(cwd() == real(B), "载入后当前 tab 根应为 projB，实际 " .. cwd())
-check(current_name():find("b1%.txt$") ~= nil, "载入后当前 buffer 应为 b1.txt，实际 " .. current_name())
+check(ws_a.id ~= ws_b.id, "两个根应各自成为一个工作空间")
+only_project(snapshot_of(proj_a.id).bufs, { "a1.txt", "a2.txt" })
+only_project(snapshot_of(proj_b.id).bufs, { "b1.txt" })
 
-workspace.load_session("TAB_S", { attach = true })
-check(tabcount() == n0, "连续载入同一 tab 作用域会话不应堆 tab")
+-- save_all 再存一遍也不会互相污染
+store.save_all()
+only_project(snapshot_of(proj_a.id).bufs, { "a1.txt", "a2.txt" })
+only_project(snapshot_of(proj_b.id).bufs, { "b1.txt" })
 
 ----------------------------------------------------------------------
--- 6. 归属导出格式：按 tab 顺序的数组
+-- 2. 同一项目内继续干活：新 buffer 会被保存
+----------------------------------------------------------------------
+
+reset()
+tcd(A)
+edit(A .. "/a1.txt")
+store.save_tab()
+local ws = registry.ensure_tab(vim.api.nvim_get_current_tabpage())
+local project = ws.projects[1]
+edit(A .. "/a2.txt")
+workspace.save_session()
+check(#snapshot_of(project.id).bufs == 2, ("同项目再保存应有两个 buffer，实际 %d"):format(#snapshot_of(project.id).bufs))
+
+----------------------------------------------------------------------
+-- 3. 快照里的根已失效：打开不抛 E344，cwd 有效
+----------------------------------------------------------------------
+
+local snap = snapshot_of(project.id)
+snap.root = base .. "/gone_root"
+store.write_snapshot(project.id, snap)
+reset()
+local ok_open, err = pcall(workspace.open_workspace, ws.id)
+check(ok_open, "根目录失效时打开工作空间不应抛错: " .. tostring(err))
+check(vim.fn.isdirectory(vim.fn.getcwd()) == 1, "打开后 cwd 应是有效目录，实际 " .. vim.fn.getcwd())
+check(current_name():find("a[12]%.txt$") ~= nil, "仍应恢复项目文件，实际 " .. current_name())
+-- 复原快照，后面还要用
+registry.set_project_root(project.id, A)
+snap.root = A
+store.write_snapshot(project.id, snap)
+
+----------------------------------------------------------------------
+-- 4. 打开工作空间：干净 tab 就地恢复，不多开 tab
+----------------------------------------------------------------------
+
+reset()
+check(snapshot.is_clean(), "reset 后应是干净 tab")
+check(workspace.open_workspace(ws.id) == true, "打开工作空间应成功")
+check(tabcount() == 1, ("干净 tab 上打开应只有 1 个 tab（实际 %d）"):format(tabcount()))
+check(cwd() == real(A), "cwd 应为 projA，实际 " .. cwd())
+check(tabcount() == 1, "重复打开不应堆 tab")
+workspace.open_workspace(ws.id)
+check(tabcount() == 1, ("再次打开仍应只有 1 个 tab（实际 %d）"):format(tabcount()))
+
+----------------------------------------------------------------------
+-- 5. 恢复后 buflisted 只含本项目 buffer
+----------------------------------------------------------------------
+
+-- 先制造一个别的项目的 buffer（不归属当前 tab）
+edit(B .. "/b1.txt")
+vim.cmd("silent! enew!")
+vim.cmd("silent! bdelete " .. vim.fn.bufnr(B .. "/b1.txt"))
+local ok_buf = vim.fn.bufadd(B .. "/b1.txt")
+vim.fn.bufload(ok_buf)
+vim.bo[ok_buf].buflisted = false
+
+reset()
+workspace.open_workspace(ws.id)
+local listed = listed_names()
+check(
+	vim.tbl_contains(listed, "a1.txt") and vim.tbl_contains(listed, "a2.txt"),
+	"恢复后应列出本项目 buffer: " .. table.concat(listed, ",")
+)
+check(not vim.tbl_contains(listed, "b1.txt"), "恢复后不应列出别的项目 buffer: " .. table.concat(listed, ","))
+
+----------------------------------------------------------------------
+-- 6. 工作空间 = 多个项目：一起打开、聚焦 active
+----------------------------------------------------------------------
+
+reset()
+tcd(A)
+edit(A .. "/a1.txt")
+store.save_tab()
+local group = registry.ensure_tab(vim.api.nvim_get_current_tabpage())
+
+-- 在 A 的 tab 里「加项目」：B 应该作为第二个项目进同一个工作空间，并新开 tab
+check(workspace.add_project(B) == true, "加项目应成功")
+check(#registry.get(group.id).projects == 2, ("工作空间应有两个项目，实际 %d"):format(#registry.get(group.id).projects))
+check(tabcount() == 2, ("加项目应新开 1 个 tab（实际 %d）"):format(tabcount()))
+store.save_all()
+
+-- 关掉两个 tab，定义保留
+while tabcount() > 1 do
+	vim.cmd("tabclose")
+end
+reset()
+check(workspace.open_workspace(group.id) == true, "打开多项目工作空间应成功")
+check(tabcount() == 2, ("应打开 2 个 tab，实际 %d"):format(tabcount()))
+check(cwd() == real(B), "应聚焦上次 active 的项目 projB，实际 " .. cwd())
+group = registry.get(group.id)
+local p_a, p_b = group.projects[1], group.projects[2]
+check(snapshot_of(p_a.id) ~= nil and snapshot_of(p_b.id) ~= nil, "两个项目都应有快照")
+workspace.open_workspace(group.id)
+check(tabcount() == 2, ("重复打开多项目工作空间不应堆 tab（实际 %d）"):format(tabcount()))
+
+----------------------------------------------------------------------
+-- 7. 归属按 tab 隔离
 ----------------------------------------------------------------------
 
 reset()
@@ -268,31 +273,40 @@ local tab2 = vim.api.nvim_get_current_tabpage()
 local buf2 = vim.api.nvim_get_current_buf()
 state.claim(tab2, buf2)
 
-local exp = session.export()
-check(exp.v == 2, "导出格式应为 v2，实际 " .. tostring(exp.v))
-check(#exp.list == 2, ("应导出 2 个 tab，实际 %d"):format(#exp.list))
-check(real(exp.list[1].root or "") == real(A), "第一项根应为 projA，实际 " .. tostring(exp.list[1].root))
-check(real(exp.list[2].root or "") == real(B), "第二项根应为 projB，实际 " .. tostring(exp.list[2].root))
-check(#exp.list[1].names == 1 and real(exp.list[1].names[1]) == real(A .. "/a1.txt"), "第一项应含 a1.txt")
+check(state.is_owned(tab1, buf1), "tab1 拥有 a1")
+check(state.is_owned(tab2, buf2), "tab2 拥有 b1")
+check(not state.is_owned(tab1, buf2), "tab1 不应拥有 b1")
 
-local scoped_exp = session.export(tab2)
-check(scoped_exp.scoped == true, "指定 tabpage 导出应标记 scoped")
-check(#scoped_exp.list == 1 and real(scoped_exp.list[1].root or "") == real(B), "scoped 导出只含该 tab")
+-- claim 一份快照不应抢走别的 tab 的归属
+session.claim(tab2, { bufs = { { name = A .. "/a1.txt" } } })
+check(state.is_owned(tab1, buf1), "claim 不应抢走 tab1 的归属")
 
 ----------------------------------------------------------------------
--- 7. v2 与旧格式的恢复
+-- 8. 旧 resession 会话文件导入
 ----------------------------------------------------------------------
 
-state.reset()
-check(session.restore(exp) == true, "v2 归属应能恢复")
-check(state.is_owned(tab1, buf1), "v2：tab1 应拥有 a1")
-check(state.is_owned(tab2, buf2), "v2：tab2 应拥有 b1")
-
--- 旧格式：{ ["1"] = { "文件名" } }
-state.reset()
-local legacy = { ["1"] = { vim.api.nvim_buf_get_name(buf1) } }
-check(session.restore(legacy) == true, "旧格式归属应能恢复")
-check(state.is_owned(vim.api.nvim_list_tabpages()[1], buf1), "旧格式：tab1 应拥有 a1")
+local old = {
+	v = 1,
+	tab_scoped = true,
+	global = { cwd = A },
+	tabs = {
+		{
+			cwd = A,
+			wins = { "leaf", { bufname = A .. "/a1.txt", cursor = { 1, 0 }, width = 80, height = 20, options = {} } },
+			options = {},
+		},
+	},
+	buffers = {
+		{ name = A .. "/a1.txt", cursor = { 1, 0 }, options = {} },
+		{ name = A .. "/a2.txt", cursor = { 1, 0 }, options = {} },
+		{ name = "term://localhost//1", cursor = { 1, 0 }, options = {} },
+	},
+	tab_workspace = { v = 2, scoped = true, list = { { root = A, names = { A .. "/a1.txt", A .. "/a2.txt" } } } },
+}
+local converted = legacy.from_resession(old)
+check(converted ~= nil, "旧会话应能转换")
+check(real(converted.root) == real(A), "转换后根应是 projA，实际 " .. tostring(converted.root))
+check(#converted.bufs == 2, ("term:// buffer 应被剔除，实际 %d 个"):format(#converted.bufs))
 
 ----------------------------------------------------------------------
 -- 收尾
@@ -303,12 +317,7 @@ pcall(vim.cmd.tcd, { args = { "/" } })
 pcall(vim.fn.delete, base, "rf")
 
 if #fails == 0 then
-	print("ok: 会话保存/载入不会再「存 A 打开成 B」")
-	if #notes > 0 then
-		for _, n in ipairs(notes) do
-			print("note: " .. n)
-		end
-	end
+	print("ok: 快照不串项目、打开工作空间不多开 tab")
 	vim.cmd("qall!")
 end
 

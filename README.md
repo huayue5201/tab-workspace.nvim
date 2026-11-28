@@ -103,21 +103,28 @@ implementation detail; `ws.load_session()` / `ws.delete_session()` /
 
 ## Keymaps and commands
 
+Only the entry point gets a key — everything else is an action inside it:
+
 ```lua
 vim.keymap.set("n", "<leader>lwl", ws.picker, { desc = "Workspace list" })
-vim.keymap.set("n", "<leader>lwn", ws.new_workspace, { desc = "New workspace" })
-vim.keymap.set("n", "<leader>lwc", ws.close_workspace, { desc = "Close workspace" })
-vim.keymap.set("n", "<leader>lst", ws.save_session, { desc = "Save snapshots now" })
+vim.keymap.set("n", "<leader>lwq", ws.close_workspace, { desc = "Close workspace" })
+vim.keymap.set("n", "<leader>lw+", ws.attach_root, { desc = "Attach extra root" })
+vim.keymap.set("n", "<leader>lw-", ws.detach_root, { desc = "Detach extra root" })
+vim.keymap.set("n", "<leader>lwp", ws.toggle_root_pin, { desc = "Pin / unpin root" })
 ```
 
 | Key | Action |
 | --- | --- |
 | `<leader>lwl` | unified list: open tabs, saved workspaces, “add project”, “open new workspace” |
-| `<leader>lwn` | new workspace from a directory |
-| `<leader>lwc` | close the current workspace's tabs |
-| `<leader>lst` | save all snapshots immediately (autosave runs every 60s anyway) |
+| `<leader>lwq` | close the current workspace's tabs (definition kept) |
+| `<leader>lw+` / `<leader>lw-` | attach / detach an auxiliary root to this project |
+| `<leader>lwp` | pin the root to the current cwd / unpin and go back to auto-follow |
 
-`:TabWorkspace picker|save|new|add|close|close-project|delete|rename|edit|reload|attach|detach|tree`
+Picking a saved workspace opens its action menu (`open/switch`, `add project`,
+`rename`, `edit local config`, `close tabs`, `delete`); picking a tab or the two
+`+` entries act immediately. The same actions are available as commands:
+
+`:TabWorkspace picker|save|new|add|close|close-project|delete|rename|edit|reload|attach|detach|pin|tree`
 
 The picker's `select` can be injected to reuse the host's UI:
 

@@ -390,6 +390,107 @@ function M.load_session(name, opts)
 	return M.open_workspace(name, opts)
 end
 
+--- 当前 tab 的根：已锁定则解锁（恢复自动跟随），否则把当前 cwd 锁成根。
+--- 一个键两种状态，取代旧的「设根 / 解绑 / 回到上一个」三个键。
+---@return boolean pinned_now
+function M.toggle_root_pin()
+	local root = require("tab_workspace.root")
+	if root.pinned() then
+		return not root.unpin()
+	end
+	return root.set_pin(vim.api.nvim_get_current_tabpage(), root.cwd())
+end
+
+--- 工作空间的二级动作菜单：lwl 选中已有工作空间后进来。
+--- 打开/切换是默认动作（回车两次即打开），其余都是季度级频次的操作。
+---@param item table picker 的 workspace item
+---@param opts? { select?: fun(items: table[], o: table, on_choice: fun(item?: table)) }
+---@return boolean
+function M.workspace_menu(item, opts)
+	opts = opts or {}
+	local select = opts.select or vim.ui.select
+	local ws = item and item.ws
+	if not ws then
+		return false
+	end
+
+	local tabs = registry().tabs_of_ws(ws.id)
+	local open_tab = tabs[1]
+	local actions = {
+		{
+			key = "open",
+			label = open_tab and "切换到（已打开）" or "打开",
+			run = function()
+				return M.open_workspace(ws.id, opts)
+			end,
+		},
+		{
+			key = "add",
+			label = "加入一个项目…",
+			run = function()
+				vim.ui.input({ prompt = "Project root: ", default = vim.fn.getcwd(), completion = "dir" }, function(input)
+					if input and input ~= "" then
+						add_to_workspace(ws, input)
+					end
+				end)
+				return true
+			end,
+		},
+		{
+			key = "rename",
+			label = "重命名…",
+			run = function()
+				vim.ui.input({ prompt = "Workspace name: ", default = ws.name }, function(input)
+					if input and input ~= "" then
+						registry().rename(ws.id, input)
+						vim.notify(string.format('renamed to "%s"', input))
+					end
+				end)
+				return true
+			end,
+		},
+		{
+			key = "edit",
+			label = open_tab and "编辑本地配置 (.nvim.lua)" or "编辑本地配置（需先打开）",
+			run = function()
+				if not open_tab then
+					vim.notify("open the workspace first", vim.log.levels.INFO)
+					return false
+				end
+				vim.api.nvim_set_current_tabpage(open_tab)
+				M.edit_local_settings()
+				return true
+			end,
+		},
+		{
+			key = "close",
+			label = open_tab and "关闭它的 tab（保留定义）" or "关闭它的 tab（未打开）",
+			run = function()
+				return M.close_workspace_tabs(ws.id)
+			end,
+		},
+		{
+			key = "delete",
+			label = "删除（含快照）",
+			run = function()
+				return M.delete_workspace(ws.id)
+			end,
+		},
+	}
+
+	local function format(action)
+		return string.format("%s  [%s]", action.label, action.key)
+	end
+
+	select(actions, { prompt = "Workspace: " .. ws.name, format_item = format }, function(action)
+		if not action then
+			return
+		end
+		action.run()
+	end)
+	return true
+end
+
 -- ================= 关闭 / 删除 =================
 
 --- 关闭当前项目（tab）：先存快照，再关 tab，最后清理孤儿 buffer。
@@ -415,27 +516,28 @@ function M.close_project()
 	return true
 end
 
---- 关闭当前工作空间（它的所有 tab）；单 tab 时等价于 close_project。
---- 只关 tab，不删定义（下次还能从 picker 打开）；删除定义用 delete_workspace。
+--- 关掉某个工作空间的所有 tab（只关 tab，保留定义）；删除定义用 delete_workspace。
+---@param ws_id string
+---@param opts? { quiet?: boolean }
 ---@return boolean
-function M.close_workspace()
-	local ws_id = registry().binding(vim.api.nvim_get_current_tabpage())
-	if not ws_id then
-		return M.close_project()
-	end
+function M.close_workspace_tabs(ws_id, opts)
+	opts = opts or {}
 	local ws = registry().get_by_id(ws_id)
 	local tabs = registry().tabs_of_ws(ws_id)
-	if #tabs <= 1 then
-		return M.close_project()
+	if #tabs == 0 then
+		vim.notify("workspace is not open", vim.log.levels.INFO)
+		return false
 	end
 
-	local choice = vim.fn.confirm(
-		string.format("Close workspace %s (%d tabs)?", ws and ws.name or ws_id, #tabs),
-		"&Yes\n&No",
-		2
-	)
-	if choice ~= 1 then
-		return false
+	if not opts.quiet then
+		local choice = vim.fn.confirm(
+			string.format("Close workspace %s (%d tabs)?", ws and ws.name or ws_id, #tabs),
+			"&Yes\n&No",
+			2
+		)
+		if choice ~= 1 then
+			return false
+		end
 	end
 
 	-- 先存：tabclose 之后就抓不到这些 tab 的布局了
@@ -449,6 +551,19 @@ function M.close_workspace()
 	end
 	lifecycle.prune()
 	return true
+end
+
+--- 关闭当前工作空间（它的所有 tab）；单 tab 时等价于 close_project。
+---@return boolean
+function M.close_workspace()
+	local ws_id = registry().binding(vim.api.nvim_get_current_tabpage())
+	if not ws_id then
+		return M.close_project()
+	end
+	if #registry().tabs_of_ws(ws_id) <= 1 then
+		return M.close_project()
+	end
+	return M.close_workspace_tabs(ws_id)
 end
 
 --- 删除工作空间定义（连带它的项目快照）。打开中的 tab 会解绑，不会被关掉。
@@ -591,9 +706,9 @@ function M.picker(opts)
 		if item.kind == "tab" then
 			M.goto_tab(item)
 		elseif item.kind == "workspace" then
-			M.open_workspace(item.ws.id, opts)
+			M.workspace_menu(item, opts)
 		elseif item.kind == "add" then
-			M.new_workspace()
+			M.add_project()
 		else
 			M.new_workspace()
 		end

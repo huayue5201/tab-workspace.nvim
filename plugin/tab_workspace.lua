@@ -13,6 +13,7 @@ local function subcommands()
 		"reload",
 		"attach",
 		"detach",
+		"pin",
 		"tree",
 	}
 end
@@ -42,6 +43,8 @@ vim.api.nvim_create_user_command("TabWorkspace", function(args)
 		ws.reload_local_settings()
 	elseif sub == "attach" then
 		ws.attach_root(args.fargs[2])
+	elseif sub == "pin" then
+		ws.toggle_root_pin()
 	elseif sub == "detach" then
 		ws.detach_root(args.fargs[2])
 	elseif sub == "tree" then

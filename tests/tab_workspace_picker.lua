@@ -159,7 +159,14 @@ check(#registry.list() == before, "add_project 不应新建工作空间")
 ws3 = registry.ensure_tab(vim.api.nvim_get_current_tabpage())
 check(#ws3.projects == 2, ("add_project 后当前工作空间应有 2 个项目，实际 %d"):format(#ws3.projects))
 
--- 7) pin toggle
+-- 7) 从干净空 tab 新建工作空间：复用这个 tab，不留下多余空 tab
+clean_tab()
+local tabs_before = #vim.api.nvim_list_tabpages()
+workspace.new_workspace(B)
+check(#vim.api.nvim_list_tabpages() == tabs_before, ("新建应复用干净空 tab（tabs %d → %d）"):format(tabs_before, #vim.api.nvim_list_tabpages()))
+check(tostring(require("tab_workspace.root").cwd()) == require("tab_workspace.store").norm(B), "新建后 cwd 应在新项目的根")
+
+-- 8) pin toggle
 -- 绑定到项目后根是锁定的（open_project → set_root → pin），lwp 在「锁根 / 跟随」之间切换
 local tab = vim.api.nvim_get_current_tabpage()
 check(root.pinned(tab), "打开项目后根应为锁定状态")

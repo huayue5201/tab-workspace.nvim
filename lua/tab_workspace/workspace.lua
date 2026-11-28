@@ -218,8 +218,9 @@ function M.open_project(project, ws, opts)
 	opts = opts or {}
 	local snapshot = require("tab_workspace.snapshot")
 	local current = vim.api.nvim_get_current_tabpage()
-	-- 只有「干净空 tab」才复用：这正是「打开工作区多出一个空 tab」的修复点
-	if not (opts.reuse and snapshot.is_clean(current)) then
+	-- 只有「干净、且还没绑定到别的工作空间的空 tab」才复用 —— 这正是
+	-- 「打开工作区多出一个空 tab」的修复点；已绑定的空 tab 不能抢，否则原项目丢 tab。
+	if not (opts.reuse and snapshot.is_clean(current) and registry().binding(current) == nil) then
 		vim.cmd("tabnew")
 	end
 	local tab = vim.api.nvim_get_current_tabpage()
@@ -309,7 +310,9 @@ local function add_to_workspace(ws, abs)
 	end
 
 	M.save_session()
-	M.open_project(project, ws, { reuse = false })
+	-- 新建/加项目与「打开工作空间」同一套复用规则：当前是干净空 tab 就地用它，
+	-- 否则新开 tab（不再无条件 tabnew，否则从空 tab 新建会剩一个空 tab）
+	M.open_project(project, ws, { reuse = true })
 	registry().set_active(ws.id, project.id)
 	return true
 end

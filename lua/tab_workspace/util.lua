@@ -46,7 +46,15 @@ function M.is_managed_buf(bufnr)
 	end
 	local bo = vim.bo[bufnr]
 	if SPECIAL_BUFTYPES[bo.buftype] then
-		return false
+		-- acwrite + 有真实文件名 != 插件内部 buffer：它是「真文件 + 自定义写入钩子」
+		-- 的包装（jupynvim 的 .ipynb、加密文件等）。jupynvim 故意把 notebook
+		-- buffer 设成 acwrite 才能让 :w 走它的 BufWriteCmd；一律按特殊 buffer
+		-- 排掉的话，notebook 一打开就从 bufferline 消失，只剩启动时那个空 buffer
+		-- 显示成 [No Name]。无名的 acwrite 仍然是插件内部 buffer，照旧排除。
+		local file_like = bo.buftype == "acwrite" and vim.api.nvim_buf_get_name(bufnr) ~= ""
+		if not file_like then
+			return false
+		end
 	end
 	if bo.ft ~= "" and (config.excluded_filetypes or EXCLUDED_FILETYPES)[bo.filetype] then
 		return false
